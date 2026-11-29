@@ -1412,7 +1412,7 @@ _exec_bg() {
     # the RUNNING job had been overwritten, and rt then exited 1 with no message. An unreachable
     # host answers neither, and the launch below goes ahead and reports for itself.
     local _seen
-    _seen="$(_ssh "tmux has-session -t '${session}' 2>/dev/null && echo running || { [ -f ~/.rt_logs/${session}.log ] && echo done; } || true" 2>/dev/null || true)"
+    _seen="$(_ssh "tmux has-session -t '=${session}' 2>/dev/null && echo running || { [ -f ~/.rt_logs/${session}.log ] && echo done; } || true" 2>/dev/null || true)"
     case "$_seen" in
       running) printf 'ERROR: [%s] job %s is already running; not launched again. Output: rt -p %s logs %s\n' \
                  "$RT_PROFILE" "$name" "$RT_PROFILE" "$session" >&2; exit 3 ;;
@@ -1489,7 +1489,7 @@ echo \"EXIT_CODE=\$(cat ${log_file}.rc 2>/dev/null || echo unknown)\" >> ${log_f
   #
   # The mangling itself is gone since the wrapper travels as a file (above). What still lands here
   # is a payload that does not parse even as written, or the decode/tmux step failing on the host.
-  if ! _ssh "tmux has-session -t '${session}' 2>/dev/null || [ -f ${log_file} ]"; then
+  if ! _ssh "tmux has-session -t '=${session}' 2>/dev/null || [ -f ${log_file} ]"; then
     die "[$RT_PROFILE] Background job '$session' did NOT start: no tmux session and no log file on $REMOTE_HOST. ssh accepted the launch, so either the payload does not parse as shell even as written (check it with 'bash -n') or decoding ~/.rt_logs/$session.sh / starting tmux failed on the host."
   fi
 

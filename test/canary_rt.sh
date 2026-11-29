@@ -2077,6 +2077,25 @@ chk "21b a finished job with that name: exit 3, told to pick a new name" \
 _ssh() { case "$*" in *'tmux has-session'*'echo running'*) : ;; *'tmux new-session'*) echo LAUNCHED > "$SCRATCH/launched" ;; esac; return 0; }
 rm -f "$SCRATCH/launched"; ( _exec_bg 'echo x' job2 ) >/dev/null 2>&1; rc=$?
 chk "21c a new name launches as before" "$([ $rc = 0 ] && [ -e "$SCRATCH/launched" ] && echo 0 || echo 1)" "rc=$rc"
+# tmux accepts a unique prefix unless the target starts with '='. An existing fixture-smoke
+# must neither block launching fixture nor count as proof that fixture started.
+_ssh() {
+  case "$*" in
+    *"has-session -t '${RT_SESSION_PREFIX}fixture'"*)
+      [[ "$*" != *'echo running'* ]] || echo running ;;
+    *"has-session -t '=${RT_SESSION_PREFIX}fixture'"*)
+      [[ "$*" != *'echo running'* && -e "$SCRATCH/launched" ]] ;;
+    *'tmux new-session'*) [[ "$launch_succeeds" == yes ]] && touch "$SCRATCH/launched" ;;
+  esac
+}
+rm -f "$SCRATCH/launched"; launch_succeeds=yes
+out="$( _exec_bg 'echo x' fixture 2>&1 )"; rc=$?
+chk "21d a longer session with the same prefix does not block a new job" \
+    "$([ $rc = 0 ] && [ -e "$SCRATCH/launched" ] && echo 0 || echo 1)" "rc=$rc out=$out"
+rm -f "$SCRATCH/launched"; launch_succeeds=no
+out="$( _exec_bg 'echo x' fixture 2>&1 )"; rc=$?
+chk "21e a longer session cannot verify a failed launch" \
+    "$([ $rc != 0 ] && grep -q 'did NOT start' <<< "$out" && echo 0 || echo 1)" "rc=$rc out=$out"
 _ssh() { case "$*" in *'tmux new-session'*) CAPTURED="$*" ;; esac; return 0; }
 
 # ── 22. stdin piped into `exec` reaches the command ──────────────────────────
