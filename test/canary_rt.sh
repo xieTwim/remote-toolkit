@@ -802,6 +802,28 @@ chk "11h ... and the documented ARRAY form still yields exactly its elements" \
        && [ "$(wc -l <<< "$out" | tr -d ' ')" -eq $(( ${#RT_DEFAULT_IGNORES[@]} + 2 )) ] && echo 0 || echo 1)" \
     "lines=$(wc -l <<< "$out" | tr -d ' ') expected=$(( ${#RT_DEFAULT_IGNORES[@]} + 2 ))"
 
+out=$(
+  MUTAGEN_IGNORE=("data/" "jobs/")
+  _sync_live_ignores() { printf '%s\n' "${RT_DEFAULT_IGNORES[@]}" 'data/ jobs/'; }
+  _sync_report_ignores 2>&1
+)
+chk "11h1 sync status names a legacy combined rule that should be two rules" \
+    "$(grep -qF "Legacy combined ignore 'data/ jobs/'" <<< "$out" && echo 0 || echo 1)"
+out=$(
+  MUTAGEN_IGNORE=("data/" "jobs/" "assets with spaces/")
+  _sync_live_ignores() { printf '%s\n' "${RT_DEFAULT_IGNORES[@]}" 'assets with spaces/'; }
+  _sync_report_ignores 2>&1
+)
+chk "11h2 a deliberate whitespace-containing array pattern is not identified as legacy" \
+    "$(if grep -q 'Legacy combined' <<< "$out"; then echo 1; else echo 0; fi)"
+out=$(
+  MUTAGEN_IGNORE=("data/" "!data/")
+  _sync_live_ignores() { printf '%s\n' "${RT_DEFAULT_IGNORES[@]}" '!data/' 'data/'; }
+  _sync_report_ignores 2>&1
+)
+chk "11h3 reordered ignore rules are reported because precedence can change" \
+    "$(grep -q 'ignores DIFFER' <<< "$out" && echo 0 || echo 1)"
+
 out=$(REMOTE_HOST=fixture; REMOTE_DIR=/remote; LOCAL_DIR=/local
   mutagen() { printf '%s\n' "$@"; }
   MUTAGEN_REMOTE_FILE_MODE=0640 MUTAGEN_REMOTE_DIRECTORY_MODE=0750 _sync_create)
@@ -814,6 +836,8 @@ out=$(REMOTE_HOST=fixture; REMOTE_DIR=/remote; LOCAL_DIR=/local
   MUTAGEN_REMOTE_FILE_MODE= MUTAGEN_REMOTE_DIRECTORY_MODE= _sync_create)
 chk "11j unset remote modes leave Mutagen's defaults in effect" \
     "$(grep -q '^--default-.*-mode' <<< "$out" && echo 1 || echo 0)" "$out"
+chk "11j1 new sessions preserve conflicting versions by default" \
+    "$(grep -qxF -- '--mode=two-way-safe' <<< "$out" && echo 0 || echo 1)"
 
 # ── 12. a bloated sync set is named BEFORE it becomes latency ────────────────
 #
@@ -1076,10 +1100,12 @@ rm -f "$SCRATCH/late-write2"
 # Against the original `sleep 4` / `-lt 4` that left no margin on either side — a working bound at
 # 3s and a broken one at 4s — and it flaked once under load. Widening the gap restores what the
 # check is for: ~3s when the bound holds, ~12s when it does not.
+slow_source=$(_shq "$(_exec_encoded_source SLOWX false)")
 cat > "$SCRATCH/bin/ssh" <<EOF
 #!/bin/sh
+slow_source=$slow_source
 case "\$*" in
-  *SLOWX*) sleep 12; echo LATE >> "$SCRATCH/late-write2" ;;
+  *"\$slow_source"*) sleep 12; echo LATE >> "$SCRATCH/late-write2" ;;
   *)       echo REMOTE_OK ;;
 esac
 EOF
@@ -1597,6 +1623,57 @@ chk "17v an exact-argument process lookup excludes the rt wrapper" \
 cat "$SCRATCH/bin17.dat" | cmd_exec --argv cat >"$O" 2>"$E"; rc=$?
 chk "17w decoding the exact arguments leaves stdin and stdout byte-exact" \
     "$([ "$rc" = 0 ] && cmp -s "$SCRATCH/bin17.dat" "$O" && echo 0 || echo 1)" "rc=$rc"
+
+for decode_with_base64 in true false; do
+  (
+    _sync_preflight_for_exec() { exec_has_base64=$decode_with_base64; }
+    cmd_exec "pgrep -f '$pattern'"
+  ) >"$O" 2>"$E"; rc=$?
+  chk "17x shell text stays out of the process list (base64=$decode_with_base64)" \
+      "$([ "$rc" = 1 ] && [ ! -s "$O" ] && [ ! -s "$E" ] && echo 0 || echo 1)" "rc=$rc out='$(cat "$O")'"
+  (
+    _sync_preflight_for_exec() { exec_has_base64=$decode_with_base64; }
+    cmd_exec $'cat <<\'END\'\n你好\nEND\n\n'
+  ) >"$O" 2>"$E"; rc=$?
+  chk "17x1 encoded shell text preserves Unicode and heredocs (base64=$decode_with_base64)" \
+      "$([ "$rc" = 0 ] && [ "$(cat "$O")" = '你好' ] && [ ! -s "$E" ] && echo 0 || echo 1)" "rc=$rc $(cat "$E")"
+done
+
+printf 'waiting\n' > "$REMOTE_DIR/exec-until-marker"
+exec_attempts=0
+until cmd_exec 'grep -qx ready exec-until-marker' >"$O" 2>"$E"; do
+  exec_attempts=$((exec_attempts + 1))
+  [ "$exec_attempts" -lt 2 ] || break
+  printf 'ready\n' > "$REMOTE_DIR/exec-until-marker"
+done
+chk "17x2 an until loop waits until the remote grep exits successfully" \
+    "$([ "$exec_attempts" = 1 ] && [ ! -s "$O" ] && [ ! -s "$E" ] && echo 0 || echo 1)"
+
+script_fixture="$SCRATCH/source script.sh"
+cat > "$script_fixture" <<'EOF'
+printf 'file=%s\n' "${0##*/}"
+printf '<%s>\n' "$@"
+cat
+exit 7
+EOF
+mkdir -p "$SCRATCH/scriptstage"
+(
+  export TMPDIR="$SCRATCH/scriptstage"
+  main -p h/p exec --script "$script_fixture" -- sh 'two words' '' < "$SCRATCH/bin17.dat"
+) >"$O" 2>"$E"; rc=$?
+{ printf 'file=source script.sh\n<two words>\n<>\n'; cat "$SCRATCH/bin17.dat"; } > "$SCRATCH/script-expected"
+chk "17y exec --script stages an exact snapshot and preserves script name, stdin, args and exit status" \
+    "$([ "$rc" = 7 ] && cmp -s "$O" "$SCRATCH/script-expected" && grep -q 'push verified' "$E" \
+       && [ -z "$(ls -A "$SCRATCH/scriptstage")" ] && echo 0 || echo 1)" "rc=$rc $(cat "$E")"
+
+(
+  export TMPDIR="$SCRATCH/scriptstage"
+  _exec_bg() { (cd "$REMOTE_DIR" && sh -c "$1"); [ "$?" -eq 7 ]; }
+  main -p h/p exec --bg --name stage --script "$script_fixture" -- sh 'two words' '' < "$SCRATCH/bin17.dat"
+) >"$O" 2>"$E"; rc=$?
+printf 'file=source script.sh\n<two words>\n<>\n' > "$SCRATCH/script-expected"
+chk "17y1 a background script uses tmux's own stdin and removes its staged copy after it exits" \
+    "$([ "$rc" = 0 ] && cmp -s "$O" "$SCRATCH/script-expected" && [ -z "$(ls -A "$SCRATCH/scriptstage")" ] && echo 0 || echo 1)" "rc=$rc $(cat "$E")"
 
 # ── 18. verified bulk transfer: `fetch` and `push` ───────────────────────────
 #

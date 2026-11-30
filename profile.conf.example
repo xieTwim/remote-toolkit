@@ -12,7 +12,7 @@ REMOTE_DIR="/home/user/project"
 # LOCAL_DIR="$HOME/Work/Remote/<host>/<profile>"
 
 # Optional — Mutagen sync
-# MUTAGEN_SYNC_MODE="two-way-resolved"   # two-way-safe|two-way-resolved|one-way-safe|one-way-replica
+# MUTAGEN_SYNC_MODE="two-way-safe"       # two-way-safe|two-way-resolved|one-way-safe|one-way-replica
 # MUTAGEN_IGNORE_VCS=1                   # 1 = pass --ignore-vcs (default), 0 = sync .git
 # MUTAGEN_IGNORE=(                       # bash array; appended to defaults
 #   "data/"

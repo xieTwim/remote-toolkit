@@ -77,6 +77,18 @@ needs `base64` to decode the arguments.
 rt -p hpc/train exec --argv bash -c 'printf "%s\n" "$1"' bash 'two words'
 ```
 
+`rt exec --script` uploads and verifies a local script in a private temporary directory before
+running it. The interpreter runs from the configured remote working directory. The script can
+read stdin in the foreground. Use `--bg` for a tmux job that returns control after launch.
+
+```bash
+rt -p hpc/train exec --no-flush --script ./analyze.py -- python3 'runs/trial A' < input.json
+rt -p hpc/train exec --bg --name analyze --script ./analyze.py -- python3 'runs/trial A'
+```
+
+Shell strings also travel encoded, which keeps their literal text out of the remote wrapper's
+command line. Remotes without `base64` decode via `printf`.
+
 ### Verify that files arrived
 
 `rt sync flush` forces a synchronization **cycle**. It does not compare content, and it does not
@@ -255,15 +267,18 @@ SLURM_ENABLED=1                 # optional, enables `rt slurm *`
 ```bash
 REMOTE_DIR="/home/user/project"               # required
 # LOCAL_DIR="$HOME/Work/Remote/<host>/<profile>" # default; override only if needed
-# MUTAGEN_SYNC_MODE="two-way-resolved"
+# MUTAGEN_SYNC_MODE="two-way-safe"
 # MUTAGEN_IGNORE_VCS=1
 # MUTAGEN_IGNORE=("data/" "*.bin")
-#   ^ a bash ARRAY, one pattern per element. A space-separated string is split on whitespace since 2026-10-18;
-#     before that it reached Mutagen as one dead pattern (see BACKLOG remote-toolkit#scalar-ignore-is-one-pattern).
+#   ^ a Bash array with one pattern per element. Scalar values split on whitespace.
 # SLURM_LOG_DIR="$REMOTE_DIR"                  # where slurm-<id>.out lands
 ```
 
 Reference templates: `host.conf.example` and `profile.conf.example` in the repo. `rt -p <host>/<profile> init` seeds both skeletons in the right place if they don't exist yet.
+
+New and recreated sessions default to `two-way-safe`. Mutagen preserves conflicting files on
+both sides and reports them in `rt sync status`. Profiles that set `two-way-resolved` give
+the local replica precedence. Mode and ignore changes take effect when the session is created.
 
 ## Troubleshooting
 

@@ -499,9 +499,8 @@ _ignore_patterns() {
   if [[ -n "${MUTAGEN_IGNORE+x}" ]]; then
     # The documented form is a bash ARRAY (`MUTAGEN_IGNORE=("data/" "*.pt")`). A profile written as a
     # space-separated SCALAR (`MUTAGEN_IGNORE="data/ jobs/"`) used to reach Mutagen as ONE pattern
-    # containing spaces, which matches nothing — the whole list was silently dead, and a 24k-file
-    # conda env started syncing to a laptop (measured 2026-10-18). A Mutagen ignore pattern never
-    # legitimately contains whitespace, so a scalar is split on it; the array form is unchanged.
+    # containing spaces, so the intended directories were included. Scalars are split on
+    # whitespace. Use an array for a pattern that matches a name containing spaces.
     if [[ "$(declare -p MUTAGEN_IGNORE 2>/dev/null)" == "declare -a"* ]]; then
       printf '%s\n' "${MUTAGEN_IGNORE[@]}"
     else
@@ -536,7 +535,10 @@ _sync_create() {
   session_name=$(_sync_session_name)
   local mutagen_url="${REMOTE_HOST}:${REMOTE_DIR}"
 
-  local sync_mode="${MUTAGEN_SYNC_MODE:-two-way-resolved}"
+  local sync_mode="${MUTAGEN_SYNC_MODE:-two-way-safe}"
+  if [[ "$sync_mode" == two-way-resolved ]]; then
+    warn "[$RT_PROFILE] MUTAGEN_SYNC_MODE=two-way-resolved gives the local replica precedence over conflicting remote changes."
+  fi
 
   local args=(
     --name="${session_name}"
@@ -704,6 +706,12 @@ _ssh() {
 # input piped into `rt exec` before the command ran (`echo 'print(1)' | rt exec 'python3 -'` printed
 # nothing, rc 0, 3 of 3 on 2026-10-19).
 _ssh_test() {
+  if [[ "${1:-}" == shell-source ]]; then
+    local probe
+    probe=$(_ssh "if command -v base64 >/dev/null 2>&1; then printf '%s\\n' __rt_base64__; fi" </dev/null 2>/dev/null) || return 1
+    if [[ "$probe" == *__rt_base64__ ]]; then exec_has_base64=true; fi
+    return 0
+  fi
   _ssh "echo ok" </dev/null >/dev/null 2>&1
 }
 
@@ -712,13 +720,13 @@ _ssh_test() {
 # sent the reader to the sync session, which has nothing to do with it and which some profiles
 # never have. RT_SSH_RETRY_WAIT is the pause between the two attempts, in seconds.
 _require_ssh() {
-  _ssh_test && { _colab_profile_kept; return 0; }
+  _ssh_test "$@" && { _colab_profile_kept; return 0; }
   sleep "${RT_SSH_RETRY_WAIT:-3}"
-  _ssh_test && { _colab_profile_kept; return 0; }
+  _ssh_test "$@" && { _colab_profile_kept; return 0; }
   # A Colab runtime takes one ssh connection, and a client that vanished (sleep, a network drop)
   # leaves the runtime holding it, so every new connection is refused until that session ends.
   if [[ -f "${RT_HOME}/${RT_HOST_GROUP}/colab.meta" ]]; then
-    _colab_heal_slot "${RT_HOST_GROUP#colab-}" && _ssh_test && { _colab_profile_kept; return 0; }
+    _colab_heal_slot "${RT_HOST_GROUP#colab-}" && _ssh_test "$@" && { _colab_profile_kept; return 0; }
     die "[$RT_PROFILE] Cannot reach Colab runtime '${RT_HOST_GROUP#colab-}' over ssh: $(tail -n 1 "${RT_HOME}/${RT_HOST_GROUP}/proxy.log" 2>/dev/null) 'rt colab ls' shows whether it still exists."
   fi
   die "[$RT_PROFILE] Cannot reach $REMOTE_HOST over ssh (two attempts, ${RT_SSH_RETRY_WAIT:-3}s apart). This is the ssh link, not the sync session. A host that answered a minute ago is usually back in a minute: retry. For a host never reached from here, 'ssh $REMOTE_HOST' shows the real error and 'rt -p $RT_PROFILE connect' sets the profile up."
@@ -1025,11 +1033,11 @@ cmd_disconnect() {
 # decision RULE, and this workspace has already paid once for carrying one in two places — the
 # copies agree until the day one is fixed. `fetch` runs an arbitrary remote command, so it needs
 # exactly this gate and needs it to stay the same gate.
-_sync_preflight_for_exec() {  # <no_flush:true|false>
+_sync_preflight_for_exec() {  # <no_flush:true|false> [SSH probe mode]
   local no_flush="${1:-false}"
 
   # Need SSH; sync state is independent
-  _require_ssh
+  _require_ssh "${2:-}"
 
   # Auto-flush sync so the remote sees latest edits before exec.
   #
@@ -1067,12 +1075,15 @@ cmd_exec() {
   local no_flush=false
   local timeout_s=""
   local has_timeout=false
+  local script=""
+  local exec_has_base64=false
   local cmd_args=()
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --bg)        bg=true; shift ;;
       --argv)      argv=true; shift ;;
+      --script)    [[ $# -ge 2 && -n "$2" ]] || die "--script requires a local file."; script="$2"; shift 2 ;;
       --name)      name="$2"; shift 2 ;;
       --name=*)    name="${1#--name=}"; shift ;;
       --no-flush)  no_flush=true; shift ;;
@@ -1084,7 +1095,7 @@ cmd_exec() {
     esac
   done
 
-  [[ ${#cmd_args[@]} -gt 0 ]] || die "Usage: rt exec [--bg] [--name NAME] [--no-flush] [--timeout SECS] [--argv] <command>"
+  [[ ${#cmd_args[@]} -gt 0 ]] || die "Usage: rt exec [--bg] [--name NAME] [--no-flush] [--timeout SECS] [--argv] <command>, or rt exec --script FILE -- INTERPRETER [ARG ...]"
 
   if [[ "$has_timeout" == true ]]; then
     _require_timeout_seconds "$timeout_s"
@@ -1093,32 +1104,93 @@ cmd_exec() {
     [[ "$bg" == false ]] || die "--timeout and --bg are contradictory: a background job outlives this shell. Use 'rt logs' to check on it."
   fi
 
-  _sync_preflight_for_exec "$no_flush"
+  if [[ -n "$script" ]]; then
+    [[ "$argv" == false ]] || die "--script already passes arguments as given. Use it without --argv."
+    [[ -f "$script" && -r "$script" ]] || die "--script needs a readable local file: $script"
+    if [[ "$bg" == true && -n "$name" ]]; then _require_jobname "$name"; fi
+    _sync_preflight_for_exec "$no_flush"
+    _exec_local_script "$timeout_s" "$bg" "$name" "$script" "${cmd_args[@]}"
+    return
+  fi
+
+  local probe_mode=""
+  if [[ "$argv" == false && "$bg" == false ]]; then probe_mode=shell-source; fi
+  _sync_preflight_for_exec "$no_flush" "$probe_mode"
 
   local command
   if [[ "$argv" == true ]]; then
     command="$(_exec_argv_command "${cmd_args[@]}")" || die "Could not encode remote command arguments."
+  elif [[ "$bg" == false ]]; then
+    command="$(_exec_encoded_source "${cmd_args[*]}" "$exec_has_base64")" || die "Could not encode remote shell source."
   else
     command="${cmd_args[*]}"
   fi
   if [[ "$bg" == true ]]; then
-    _exec_bg "$command" "$name"
+    _exec_bg "$command" "$name" </dev/null
   else
     _exec_sync "$command" "$timeout_s"
   fi
 }
 
 _exec_argv_command() {
-  local arg quoted="" encoded
+  local arg quoted=""
   for arg in "$@"; do
     quoted+="$(_shq "$arg") "
   done
-  # Keep literal arguments out of the wrapper's argv so a process search sees only real matches.
-  encoded="$(printf '%s' "$quoted" | base64 | tr -d '\n')" || return 1
+  _exec_encoded_source "$quoted" true
+}
+
+_exec_encoded_source() {  # <shell source> <remote supports base64: true|false>
+  local encoded format suffix
+  if [[ "$2" == true ]]; then
+    encoded=$(printf '%s.' "$1" | base64 | tr -d '\n') || return 1
+    format=%s; suffix=' | base64 -d'
+  else
+    # POSIX printf suffices on minimal hosts. The trailing dot protects final newlines when
+    # the remote shell stores the decoded source with command substitution.
+    encoded=$(printf '%s.' "$1" | od -An -v -t o1 | awk '{for (i = 1; i <= NF; i++) printf "\\0%s", $i}') || return 1
+    format=%b; suffix=''
+  fi
   cat <<EOF
-__rt_argv=\$(printf '%s' '$encoded' | base64 -d) || exit 126
-eval "\$__rt_argv"
+__rt_source=\$(printf '$format' '$encoded'$suffix) || exit 126
+eval "\${__rt_source%.}"
 EOF
+}
+
+# Stage outside the project so read-only and session-less profiles can run a local script while
+# keeping SSH stdin available to the interpreter. The remote shell owns cleanup after launch.
+_exec_local_script() {  # <timeout> <background> <job name> <file> <interpreter> [args ...]
+  local limit="$1" bg="$2" name="$3" file="$4" interpreter="$5" stage remote_file cleanup command rc=0 arg
+  shift 5
+  stage=$(_ssh "cd $(_shq "$REMOTE_DIR") && umask 077 && mktemp -d \"\${TMPDIR:-/tmp}/rt-script.XXXXXX\"" </dev/null) \
+    || die "[$RT_PROFILE] Could not allocate a remote script directory."
+  [[ "$stage" == /* && "${stage##*/}" == rt-script.* && "$stage" != *$'\n'* ]] \
+    || die "[$RT_PROFILE] The remote script directory could not be established."
+  remote_file="$stage/${file##*/}"
+  cleanup="rm -f $(_shq "$remote_file"); rmdir $(_shq "$stage")"
+  if cmd_push -- "$file" "$remote_file" >&2; then
+    command="trap $(_shq "$cleanup") EXIT"
+    command+=$'\n'
+    command+="$(_shq "$interpreter") $(_shq "$remote_file")"
+    for arg in "$@"; do command+=" $(_shq "$arg")"; done
+    if [[ "$bg" == true ]]; then
+      ( _exec_bg "$command" "$name" ) </dev/null || rc=$?
+      if [[ "$rc" == 3 ]]; then
+        _ssh "$cleanup" </dev/null >/dev/null 2>&1 || true
+      elif [[ "$rc" != 0 ]]; then
+        warn "[$RT_PROFILE] Inspect the remote job before retrying. Its script was staged at $remote_file."
+      fi
+    else
+      _exec_sync "$command" "$limit" || rc=$?
+      case "$rc" in
+        124|125|130|143|255) warn "[$RT_PROFILE] The script was staged at $remote_file. The remote shell cleans it up when it exits." ;;
+      esac
+    fi
+  else
+    rc=$?
+    _ssh "$cleanup" </dev/null >/dev/null 2>&1 || true
+  fi
+  return "$rc"
 }
 
 # ── What `exec` actually delivered ─────────────────────────────────────────────
@@ -1927,7 +1999,7 @@ cmd_sync() {
     status)
       info "[$RT_PROFILE] Sync state: $(_sync_status)"
       _sync_report_ignores
-      mutagen sync list --label-selector "$(_sync_label_selector)" 2>&1 || true
+      mutagen sync list --long --label-selector "$(_sync_label_selector)" 2>&1 || true
       ;;
     "")
       die "Usage: rt sync flush [--timeout SECS] [--interval SECS] [<path>...] | rt sync status"
@@ -1948,7 +2020,7 @@ cmd_sync() {
 # MUTAGEN_IGNORE — changes nothing about the running session, and the config file everyone
 # reads to answer "what is excluded?" is then simply wrong about it.
 _sync_report_ignores() {
-  local live want
+  local live want pattern part matches parts
   live=$(_sync_live_ignores) || live=""
   if ! _has_sync; then
     printf '  Effective ignores: (no live session — these would apply on the next connect)\n'
@@ -1972,15 +2044,30 @@ _sync_report_ignores() {
     *)                                          printf '    [VCS directory handling: could not be established]\n' ;;
   esac
 
-  want=$(_ignore_patterns)
-  if [[ "$(printf '%s\n' "$live" | sed '/^$/d' | sort)" != "$(printf '%s\n' "$want" | sed '/^$/d' | sort)" ]]; then
-    warn "[$RT_PROFILE] The live session's ignores DIFFER from what this profile's config would create now. Ignores are frozen at session-create time, so editing MUTAGEN_IGNORE has not changed what is being excluded. Recreate to apply: 'rt -p $RT_PROFILE disconnect && rt -p $RT_PROFILE connect'."
-    printf '  Config would create (differences marked):\n'
+  live=$(printf '%s\n' "$live" | sed '/^$/d')
+  want=$(_ignore_patterns | sed '/^$/d')
+  if [[ "$live" != "$want" ]]; then
+    warn "[$RT_PROFILE] The live session's ignores DIFFER from what this profile's config would create now. Recreate at a quiet time to apply the config. The default two-way-safe mode preserves conflicting versions."
+    while IFS= read -r pattern; do
+      [[ "$pattern" == *[[:space:]]* ]] || continue
+      grep -Fxq -- "$pattern" <<< "$want" && continue
+      read -r -a parts <<< "$pattern"
+      [[ -n "${parts[1]:-}" ]] || continue
+      matches=true
+      for part in "${parts[@]}"; do
+        if ! grep -Fxq -- "$part" <<< "$want"; then matches=false; break; fi
+      done
+      if [[ "$matches" == true ]]; then
+        warn "[$RT_PROFILE] Legacy combined ignore '$pattern' is one live pattern. The separate rules apply after recreation."
+      fi
+    done <<< "$live"
+    printf '  Config would create (in rule order):\n'
+    printf '%s\n' "$want" | sed 's/^/    /'
     # `|| true`: `diff` exits 1 when the inputs differ, which is ALWAYS the case here, and under
     # `set -euo pipefail` that aborted the whole command. Measured: `rt sync status` on a
     # drifted profile printed the differences, then exited 1 without the Mutagen dump that
     # follows — the diagnostic command failing on exactly the profiles it exists to diagnose.
-    diff <(printf '%s\n' "$live" | sed '/^$/d' | sort) <(printf '%s\n' "$want" | sed '/^$/d' | sort) \
+    diff <(printf '%s\n' "$live" | sort) <(printf '%s\n' "$want" | sort) \
       | sed -n 's/^</    only LIVE:   /p; s/^>/    only CONFIG: /p' || true
   fi
 }
@@ -4038,6 +4125,10 @@ COMMANDS:
                        Pass exact arguments, including empty ones. Requires
                        remote base64. The wrapper keeps arguments out of its
                        own process command line.
+  exec [--bg] --script FILE -- INTERPRETER [arg...]
+                       Verify and stage a local script outside the sync root.
+                       Run INTERPRETER with the staged script and exact args.
+                       A foreground script can read the caller's stdin.
   exec --timeout SECS <cmd>
                        Bound the wait on a foreground command; exits 124 if it
                        elapses. Use this instead of wrapping rt in timeout(1) --
@@ -4178,7 +4269,7 @@ CONFIG LAYOUT (in \$RT_HOME):
   Profile-level (<profile>.conf):
     REMOTE_DIR           /path/on/remote — required
     LOCAL_DIR            local replica (default: ~/Work/Remote/<host>/<profile>)
-    MUTAGEN_SYNC_MODE    default: two-way-resolved
+    MUTAGEN_SYNC_MODE    default: two-way-safe
     MUTAGEN_IGNORE_VCS   1 = pass --ignore-vcs (default), 0 = sync .git
     MUTAGEN_IGNORE       bash array of extra ignore patterns
     MUTAGEN_REMOTE_FILE_MODE       octal default for remote files, e.g. 0640
@@ -4240,7 +4331,7 @@ main() {
         RT_PROFILE="$2"; shift 2; continue ;;
       --profile=*)  RT_PROFILE="${1#--profile=}"; shift; continue ;;
       --)           stop=true ;;
-      --name|--timeout|--interval|--password|--require-file)
+      --name|--timeout|--interval|--password|--require-file|--script)
         rest+=("$1"); shift
         [[ $# -gt 0 ]] && { rest+=("$1"); shift; }
         continue ;;

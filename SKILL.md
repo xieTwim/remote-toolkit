@@ -176,11 +176,11 @@ wandb/  outputs/  checkpoints/  .ipynb_checkpoints/
 
 Plus `.git/` when `MUTAGEN_IGNORE_VCS=1` (the default), plus whatever the profile adds in `MUTAGEN_IGNORE`.
 
-**`MUTAGEN_IGNORE` is a bash array, one pattern per element**: `MUTAGEN_IGNORE=("data/" "*.pt")`. A
+**`MUTAGEN_IGNORE` is a Bash array with one pattern per element**. For example, `MUTAGEN_IGNORE=("data/" "*.pt")`. A
 space-separated string (`MUTAGEN_IGNORE="data/ jobs/"`) is split on whitespace when a session is created. A session
-created from the string form by an older `rt` can still carry it as one pattern containing spaces, which matches
-nothing: the tell is such a "pattern" in `rt sync status`, or `mutagen sync list` counting the files you meant to
-exclude. Recreate that session (`rt disconnect && rt connect`).
+created from the string form by an older `rt` can still carry it as one pattern containing spaces and leave the
+intended paths included. `rt sync status` names a legacy combined rule when its parts match the current config.
+Recreate that session during a quiet period with `rt disconnect && rt connect`.
 
 If another user on the remote needs access, set profile options such as
 `MUTAGEN_REMOTE_FILE_MODE=0640` and `MUTAGEN_REMOTE_DIRECTORY_MODE=0750`.
@@ -190,7 +190,7 @@ Mutagen carries executable permissions from the source file.
 Three consequences that have each cost time:
 
 1. **A training run writing to `outputs/` or `checkpoints/` produces nothing locally.** That is by design — those are large — but it means the local replica is *not* a copy of the remote, and "it did not sync" is usually "it was never in scope". Write results you want back to a path outside the ignore set, or fetch them explicitly with `rt exec 'cat …'`.
-2. **Ignores are frozen when the session is created.** Editing `MUTAGEN_IGNORE` does nothing to a running session. You must `rt disconnect && rt connect` to apply it. **A recreate has no common ancestor: every file that differs between the two sides is a conflict, and `two-way-resolved` hands conflicts to the LOCAL side** — a remote-written file (a slurm log, a results file) whose local copy is stale gets overwritten by the stale copy, silently. Before recreating, delete the local copies of remote-owned files or `rt fetch` them first (measured 2026-10-18: a finished job's 5 KB log on the host became the 185-byte local copy). `rt sync status` prints the **live** session's effective ignores and warns when they no longer match what the config would create — trust that output, not the config file.
+2. **Ignores are frozen when the session is created.** Editing `MUTAGEN_IGNORE` does nothing to a running session. Run `rt disconnect && rt connect` during a quiet period to apply the new rules. New sessions default to **`two-way-safe`**, so conflicting versions stay on their respective endpoints. `rt sync status` shows the live ignores and conflicts. An explicit `MUTAGEN_SYNC_MODE=two-way-resolved` gives the local replica precedence, including during recreation. Use `rt verify` to confirm the files a job needs before launch.
 3. **A growing ignore list is a smell.** It usually means a sync bucket is being used as storage. Prune the bucket instead; see *Sync timing & the flush wedge* below.
 
 ### Remote Command Execution
@@ -205,8 +205,9 @@ rt -p fact-cluster/scratch exec --argv bash -c 'printf "%s\n" "$1"' bash 'two wo
 ```
 
 Use `--argv` for exact program arguments, including empty ones or strings containing spaces.
-The wrapper keeps the argument text out of its process command line. Use this form for a
-literal `pgrep -f` search. The remote needs `base64` to decode the arguments.
+The remote needs `base64` to decode `--argv`. Foreground shell strings also travel encoded and
+can use POSIX `printf` on hosts without `base64`. This keeps the text of a literal `pgrep -f`
+search out of the wrapper process.
 
 For a local script that can run from stdin, stream it to the remote interpreter. This works
 with session-less profiles and read-only project directories.
@@ -214,6 +215,15 @@ with session-less profiles and read-only project directories.
 ```bash
 rt -p host/work exec --no-flush --argv python3 - --input 'runs/trial A' < ./analyze.py
 rt -p host/work exec --no-flush --argv sh -s -- 'runs/trial A' < ./analyze.sh
+```
+
+If the script needs a file path or its own stdin, stage a verified copy with `--script`. The
+copy lives outside the project directory and is removed when the remote shell finishes. Only
+the named script is copied. The interpreter runs from the profile's working directory.
+
+```bash
+rt -p host/work exec --no-flush --script ./analyze.py -- python3 'runs/trial A' < input.json
+rt -p host/work exec --no-flush --bg --name analyze --script ./analyze.py -- python3 'runs/trial A'
 ```
 
 **To bound a read, use `--timeout`, never `timeout(1)`.** macOS has no `timeout` — it is `gtimeout`, from coreutils, and usually not installed — so `timeout 30 rt … exec …` dies with `command not found: timeout` **without running the command at all**. Written as `timeout 30 rt … exec … | head -3` it is worse: the pipeline still exits 0 because `head` succeeded, so a read that never happened is indistinguishable from a successful read that returned nothing. `rt exec --timeout SECS` implements the bound inside `rt` in pure Bash, needs no GNU binary, and exits **124** (timeout(1)'s conventional code) when it elapses.
@@ -397,7 +407,7 @@ Rules:
 
 ## Important Rules
 
-1. **Long-running commands** — use `rt exec --bg` (any host) or `rt slurm submit` (Slurm hosts). SSH timeouts will kill foreground commands over a few minutes. **A stop from your side — Ctrl-C, a task stop, a closed terminal — kills only the local `ssh`; the remote command keeps running as an orphan.** `rt exec` says so at that moment (exit 128+signal, output marked as a PREFIX) and has no kill plumbing by design: anything you may need to stop goes through `--bg`, where `rt logs` names the tmux session to kill; otherwise `pgrep`/`kill` it on the host. **When you kill by pattern through `rt exec`, the pattern must not match the exec itself**: `rt exec` runs your text inside a `bash -c '…'` wrapper whose command line contains the pattern, so `pkill -f '<pattern>'` kills that wrapper too and the output ends as a TRUNCATED prefix without telling you whether the kill worked (measured 2026-09-13). Match the program name (`pgrep -x du`), use the bracket trick (`pkill -f '[d]u -sh …'`), or read `ps` first and kill by PID.
+1. **Long-running commands** — use `rt exec --bg` (any host) or `rt slurm submit` (Slurm hosts). SSH timeouts will kill foreground commands over a few minutes. **A stop from your side — Ctrl-C, a task stop, a closed terminal — kills only the local `ssh`; the remote command keeps running as an orphan.** `rt exec` says so at that moment (exit 128+signal, output marked as a PREFIX) and has no kill plumbing by design: anything you may need to stop goes through `--bg`, where `rt logs` names the tmux session to kill; otherwise `pgrep`/`kill` it on the host. For process selection, use a specific program name with `pgrep -x` or check `ps` and use the PID. A nested shell started by your own command can still expose its literal arguments to `pgrep -f`.
 
 2. **A failed flush is two different states, and the callers differ on purpose.** `_sync_flush` returns **2** (paused session or a mutagen error — *nothing* was synchronised) or **3** (the `RT_FLUSH_TIMEOUT` bound elapsed; the daemon keeps syncing). `rt exec` REFUSES on 2 and continues with a warning on 3 — refusing on a routine timeout would just make `--no-flush` habitual. `rt slurm submit` refuses on BOTH, because a queued job outlives the shell that queued it, and it also refuses when there is **no sync session at all** (`--assume-staged` if the script was placed there by other means). `rt sync flush` exits non-zero when it could not flush.
 
