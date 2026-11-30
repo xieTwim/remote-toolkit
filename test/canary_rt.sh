@@ -1599,6 +1599,17 @@ cmd_fetch "$D/failed.csv" "echo partial; exit 4" 2>"$E18"; rc=$?
 chk "18h a non-zero remote command does not write the destination, and keeps its own status" \
     "$([ "$rc" = 4 ] && [ ! -e "$D/failed.csv" ] && echo 0 || echo 1)" "rc=$rc"
 
+_ssh() { sh -c "$1" | tee "$SCRATCH/failed-payload"; }
+cmd_fetch "$D/keep.csv" 'printf partial; printf "tar: file changed as we read it\n" >&2; exit 1' 2>"$E18"; rc=$?
+chk "18h1 a failed archive reports remote stderr without transferring its partial payload" \
+    "$([ "$rc" = 1 ] && [ ! -s "$SCRATCH/failed-payload" ] && [ "$(cat "$D/keep.csv")" = existing ] \
+        && grep -q 'file changed as we read it' "$E18" && grep -q 'the remote command exited 1' "$E18" && echo 0 || echo 1)" "rc=$rc"
+_ssh() { sh -c "$1"; }
+cmd_fetch --timeout 10 "$D/failed.csv" 'exit 124' 2>"$E18"; rc=$?
+chk "18h2 a known remote exit 124 is reported as a command failure" \
+    "$([ "$rc" = 124 ] && [ ! -e "$D/failed.csv" ] && grep -q 'the remote command exited 124' "$E18" \
+        && ! grep -q 'bound ended' "$E18" && echo 0 || echo 1)" "rc=$rc $(cat "$E18")"
+
 # UNVERIFIABLE is not MISMATCH — the distinction `rt verify` already draws, and the one that
 # decides whether a human should investigate the file or the host.
 _ssh() { PATH="$SCRATCH/nosha" sh -c "$1"; }
@@ -1742,6 +1753,10 @@ REMOTE_DIR="$SCRATCH/proj"
 ( cmd_fetch "/no-such-remote-dir/one.csv" "$D/swapped.csv" ) 2>"$E18"; rc=$?
 chk "18x7 the two arguments in the other order are answered with the form to use" \
     "$([ "$rc" = 1 ] && grep -q 'LOCAL path to write first' "$E18" && grep -q 'cat <remote-path>' "$E18" && [ ! -e "$D/swapped.csv" ] && echo 0 || echo 1)" "rc=$rc"
+cmd_fetch "$REMOTE_DIR/one.csv" "$D/swapped.csv" 2>"$E18"; rc=$?
+chk "18x7b a swapped fetch with an existing parent shows the form on exit 127" \
+    "$([ "$rc" = 127 ] && grep -q 'the remote command exited 127' "$E18" && grep -q 'cat <remote-path>' "$E18" \
+        && cmp -s "$REMOTE_DIR/one.csv" "$D/got.csv" && echo 0 || echo 1)" "rc=$rc $(cat "$E18")"
 ( cmd_fetch "$D/flag-after.csv" "cat $REMOTE_DIR/one.csv" --no-flush ) 2>"$E18"; rc=$?
 chk "18x8 --no-flush after the command is refused, not sent to the remote" \
     "$([ "$rc" = 1 ] && grep -q 'Options go first' "$E18" && [ ! -e "$D/flag-after.csv" ] && echo 0 || echo 1)" "rc=$rc"
@@ -1768,7 +1783,7 @@ REMOTE_DIR="$P"
 # the remote: `_exec_bg` runs the job text as tmux's shell would, `_ssh` runs each short call.
 DH="$SCRATCH/dhome"; mkdir -p "$DH/.rt_logs"
 REMOTE_DIR="$SCRATCH/proj"
-_exec_bg() { ( cd "$REMOTE_DIR" && HOME="$DH" sh -c "$1" ) > "$DH/.rt_logs/job.log" 2>&1; return 0; }
+_exec_bg() { ( cd "$REMOTE_DIR" && HOME="$DH" sh -c "$1" ) > "$DH/.rt_logs/${RT_SESSION_PREFIX}$2.log" 2>&1; return 0; }
 _ssh() { HOME="$DH" sh -c "$1"; }
 staged() { ls "$DH/.rt_logs" 2>/dev/null | grep -c -e '\.out$' -e '\.trailer$' | tr -d ' '; }
 head -c 100000 /dev/urandom > "$REMOTE_DIR/big.bin"
@@ -1835,9 +1850,11 @@ chk "18y6 three unanswered checks are said, waited out, and the payload still ar
     "$([ "$rc" = 0 ] && cmp -s "$REMOTE_DIR/one.csv" "$D/det-unreach.csv" && grep -q 'three checks in a row' "$E18" && echo 0 || echo 1)" "rc=$rc $(cat "$E18")"
 _ssh() { HOME="$DH" sh -c "$1"; }
 
-RT_FETCH_POLL=0 cmd_fetch --detached "$D/det-failed.csv" "echo partial; exit 4" 2>"$E18"; rc=$?
-chk "18y7 a failed remote command keeps its status and writes no destination" \
-    "$([ "$rc" = 4 ] && [ ! -e "$D/det-failed.csv" ] && [ "$(staged)" = 0 ] && echo 0 || echo 1)" "rc=$rc staged=$(staged)"
+RT_FETCH_POLL=0 cmd_fetch --detached "$D/det-failed.csv" \
+  'printf partial; printf "tar: file changed as we read it\n" >&2; exit 1' >"$SCRATCH/det-stdout" 2>"$E18"; rc=$?
+chk "18y7 a failed detached fetch surfaces remote stderr and keeps its status" \
+    "$([ "$rc" = 1 ] && [ ! -e "$D/det-failed.csv" ] && [ "$(staged)" = 0 ] && [ ! -s "$SCRATCH/det-stdout" ] \
+        && grep -q 'file changed as we read it' "$E18" && grep -q 'logs rt_h_p_bg_fetch-' "$E18" && echo 0 || echo 1)" "rc=$rc staged=$(staged) $(cat "$E18")"
 
 # A job still running at the bound: the wait ends, nothing is written, the job is named.
 _exec_bg() { return 0; }

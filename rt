@@ -2233,6 +2233,11 @@ cd $(_shq "$REMOTE_DIR") && (
 ${command}
 ) > "\$__rt_t"
 __rt_rc=\$?
+if [ "\$__rt_rc" -ne 0 ]; then
+  rm -f "\$__rt_t"
+  printf '%s%s - 0\n' $(_shq "$token") "\$__rt_rc" >&2
+  exit "\$__rt_rc"
+fi
 if [ -n "\$RTH" ]; then __rt_d=\$(\$RTH < "\$__rt_t" | awk '{print \$1}'); else __rt_d=NO_SHA_TOOL; fi
 __rt_n=\$(wc -c < "\$__rt_t" | tr -d ' ')
 cat "\$__rt_t"
@@ -2354,7 +2359,7 @@ cmd_fetch() {
   else
     _ssh "$remote" > "$tmp" 2> "$acct/err" < /dev/null || transport=$?
   fi
-  [[ "$transport" -eq 124 ]] && { _exec_reap 2 "$filter_pid" || true; }
+  [[ -n "$limit" && "$transport" -eq 124 ]] && { _exec_reap 2 "$filter_pid" || true; }
   wait "$filter_pid" 2>/dev/null || true
 
   local trailer; trailer="$(cat "$acct/tr" 2>/dev/null || true)"
@@ -2458,8 +2463,12 @@ _fetch_detached_wait() {  # <dest> <tmp> <session> <stage> <deadline or EMPTY>
     return 125
   fi
   if (( t_rc != 0 )); then
-    _ssh "rm -f ${stage}.out ${stage}.trailer" </dev/null >/dev/null 2>&1 || true
-    warn "[$RT_PROFILE] fetch: the remote command exited $t_rc. $dest was NOT written — a payload from a command that failed is not an artifact. Its stderr: rt -p $RT_PROFILE logs $session"
+    # The job keeps its full log. Read a bounded tail during staging cleanup so the cause is
+    # visible even to a caller that never opens the log.
+    _ssh "tail -c 8192 ${stage}.log 2>/dev/null; rm -f ${stage}.out ${stage}.trailer" \
+      </dev/null >&2 2>/dev/null || true
+    _fetch_report_command_failure "$dest" "$t_rc"
+    warn "[$RT_PROFILE] fetch --detached job log available via: rt -p $RT_PROFILE logs $session"
     return "$t_rc"
   fi
 
@@ -2499,6 +2508,13 @@ _fetch_detached_wait() {  # <dest> <tmp> <session> <stage> <deadline or EMPTY>
   return "$settle"
 }
 
+_fetch_report_command_failure() {  # <dest> <remote status>
+  warn "[$RT_PROFILE] fetch: the remote command exited $2. $1 was NOT written."
+  if [[ "$2" == 127 ]]; then
+    warn "[$RT_PROFILE] fetch takes the local output path first, then a remote command. To pull a file: rt fetch <local-path> \"cat <remote-path>\""
+  fi
+}
+
 # Decide, in the order the facts are decided, and DELETE the incoming file on every path that is
 # not a verified success. Leaving it behind is how a partial payload gets picked up later by a
 # glob and read as an artifact.
@@ -2507,7 +2523,7 @@ _fetch_settle() {  # <dest> <tmp> <transport> <trailer-rc> <trailer-digest> <tra
   local got_len got_dig
   got_len="$(wc -c < "$tmp" 2>/dev/null | tr -d ' ')"; got_len="${got_len:-0}"
 
-  if [[ "$transport" -eq 124 ]]; then
+  if [[ "$transport" -eq 124 && ( -z "$t_rc" || "$t_rc" == 0 ) ]]; then
     rm -f "$tmp"
     warn "[$RT_PROFILE] fetch TRUNCATED: $got_len bytes arrived before the --timeout bound ended the wait. $dest was NOT written."
     return 124
@@ -2520,7 +2536,7 @@ _fetch_settle() {  # <dest> <tmp> <transport> <trailer-rc> <trailer-digest> <tra
   fi
   if [[ "$t_rc" -ne 0 ]]; then
     rm -f "$tmp"
-    warn "[$RT_PROFILE] fetch: the remote command exited $t_rc. $dest was NOT written — a payload from a command that failed is not an artifact, whatever its digest says."
+    _fetch_report_command_failure "$dest" "$t_rc"
     return "$t_rc"
   fi
   if [[ "$t_dig" == "NO_SHA_TOOL" ]]; then

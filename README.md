@@ -109,6 +109,11 @@ preflight even when sync is paused or unknown, and runs against the remote files
 SSH reachability and digest checks still apply. Use this when the remote inputs are already
 correct; it does not establish that local edits have arrived. `fetch --timeout N` bounds the wait.
 
+If the remote command fails, `fetch` reports its exit status. Detached fetches also show the
+available end of the job log on stderr and give the command to read the full log. For a run
+directory that is still being written, check the run's completion markers before fetching an
+archive. The digest verifies the bytes transferred, while the markers establish run completion.
+
 ### What does not sync
 
 The local replica is **not** a full copy of the remote directory. Every profile is created with this default ignore set, and files under these paths never cross in either direction:
