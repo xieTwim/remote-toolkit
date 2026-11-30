@@ -159,6 +159,13 @@ _sync_probe() {
   mutagen sync list --label-selector "$sel" --template "$RT_SYNC_TEMPLATE" 2>/dev/null
 }
 
+_sync_identifier() {
+  local id
+  id=$(mutagen sync list --label-selector "$1" --template '{{range .}}{{.Identifier}}{{"\n"}}{{end}}' 2>/dev/null) || return 1
+  [[ "$id" =~ ^[a-zA-Z0-9_]+$ ]] || return 1
+  printf '%s\n' "$id"
+}
+
 # The status verbs this classifier recognises, measured from Mutagen 0.18.1 (`strings` on the
 # binary, cross-checked by driving each state on local endpoints).
 #
@@ -391,9 +398,12 @@ _sync_warn_if_bloated() {
 }
 
 _sync_flush() {
-  local sel
+  local sel id=""
   sel=$(_sync_label_selector "$@")
   _sync_warn_if_bloated "$@"
+  # A selector matching zero sessions gives a successful no-op. Resolve the exact ID before
+  # the state check so a session removed or replaced during this call fails the flush.
+  id=$(_sync_identifier "$sel") || true
   # Three states in which a flush CANNOT succeed, and returning 3 for any of them would be a
   # fail-open: `exec` continues on 3 (correctly — 3 means the daemon is still working), so a
   # session that is never going to converge would let a command run against stale code behind a
@@ -408,6 +418,9 @@ _sync_flush() {
   local _st
   _st=$(_sync_status "$@")
   case "$_st" in
+    none)
+      warn "No sync session to flush. Check 'rt -p ${RT_PROFILE} sync status'."
+      return 2 ;;
     paused)
       warn "Sync session is PAUSED — flush skipped. 'rt -p ${RT_PROFILE} connect' resumes it."
       return 2 ;;
@@ -433,8 +446,9 @@ _sync_flush() {
   # times out usually means the profile is missing MUTAGEN_IGNORE entries for
   # a heavy dir (bloated sync set). For read-only monitoring (no local edits to
   # push — e.g. a CVM grep/stat/cat) prefer 'rt exec --no-flush' to skip it.
+  [[ -n "$id" ]] || { warn "Could not identify exactly one sync session to flush."; return 2; }
   local rc=0
-  _run_bounded "${RT_FLUSH_TIMEOUT:-10}" mutagen sync flush --label-selector "$sel" || rc=$?
+  _run_bounded "${RT_FLUSH_TIMEOUT:-10}" mutagen sync flush "$id" || rc=$?
   case "$rc" in
     0)   return 0 ;;
     124) return 3 ;;   # the bound, not a failure of the sync itself
@@ -674,6 +688,12 @@ _require_jobid() {
 _require_jobname() {
   [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] \
     || die "Invalid job name '$1'. Use letters, digits, '.', '_' and '-', starting with a letter or digit."
+}
+
+_require_timeout_seconds() {
+  local duration="$1"
+  [[ "$duration" =~ ^[1-9][0-9]*$ && "$duration" == "$((duration))" ]] \
+    || die "--timeout takes whole seconds greater than zero, got '$duration'."
 }
 
 _ssh() {
@@ -1018,27 +1038,23 @@ _sync_preflight_for_exec() {  # <no_flush:true|false>
   # skipped, and the command ran with no flush and no warning — the most permissive path taken
   # for the least established state, which is the same fail-open `slurm submit` had for "no
   # session at all". Found by an independent review of this session's own change.
-  if [[ "$no_flush" == false ]]; then
-    local _sst
-    _sst=$(_sync_status)
-    if [[ "$_sst" == "unknown" ]]; then
-      die "[$RT_PROFILE] Could not establish whether this profile has a sync session (the Mutagen daemon could not be asked, or answered ambiguously), so nothing establishes that the remote has your latest edits. Check 'mutagen daemon start' and 'rt -p $RT_PROFILE sync status', or pass --no-flush if you intend to run against the remote as it stands."
-    fi
-  fi
+  [[ "$no_flush" == false ]] || return 0
+  local sync_state
+  sync_state=$(_sync_status)
+  case "$sync_state" in
+    none) return 0 ;;
+    unknown)
+      die "[$RT_PROFILE] Could not establish whether this profile has a sync session (the Mutagen daemon could not be asked, or answered ambiguously), so nothing establishes that the remote has your latest edits. Check 'mutagen daemon start' and 'rt -p $RT_PROFILE sync status', or pass --no-flush if you intend to run against the remote as it stands." ;;
+  esac
 
-  if [[ "$no_flush" == false ]] && _has_sync; then
-    # 2 = nothing synchronised. Running now would execute whatever code happens to be on the
-    # remote, and the caller — usually a script or an agent branching on $? — would be told the
-    # command succeeded. That is how a GPU job silently runs yesterday's code. 3 = the 10s bound
-    # elapsed while the daemon kept working; the edits are probably arriving, so it continues,
-    # but it says WHAT it could not establish rather than "had issues".
-    local _frc=0
-    _sync_flush || _frc=$?
-    case "$_frc" in
-      2) die "[$RT_PROFILE] Sync could NOT be flushed (paused session or a mutagen error), so the remote may not have your latest edits and this command would run against unknown code. Fix with 'rt -p $RT_PROFILE connect', or pass --no-flush if you intend to run against the remote as it stands." ;;
-      3) warn "[$RT_PROFILE] Flush did not finish within ${RT_FLUSH_TIMEOUT:-10}s — the daemon is still syncing, so this command may see slightly older files. Raise RT_FLUSH_TIMEOUT, or add the heavy dir to MUTAGEN_IGNORE." ;;
-    esac
-  fi
+  # Once a session is observed, let _sync_flush recheck it and surface any failure. A separate
+  # _has_sync query could turn a daemon failure into "no session" and bypass the flush entirely.
+  local flush_status=0
+  _sync_flush || flush_status=$?
+  case "$flush_status" in
+    2) die "[$RT_PROFILE] Sync could NOT be flushed (paused session or a mutagen error), so the remote may not have your latest edits and this command would run against unknown code. Fix with 'rt -p $RT_PROFILE connect', or pass --no-flush if you intend to run against the remote as it stands." ;;
+    3) warn "[$RT_PROFILE] Flush did not finish within ${RT_FLUSH_TIMEOUT:-10}s — the daemon is still syncing, so this command may see slightly older files. Raise RT_FLUSH_TIMEOUT, or add the heavy dir to MUTAGEN_IGNORE." ;;
+  esac
 }
 
 cmd_exec() {
@@ -1050,6 +1066,7 @@ cmd_exec() {
   local name=""
   local no_flush=false
   local timeout_s=""
+  local has_timeout=false
   local cmd_args=()
 
   while [[ $# -gt 0 ]]; do
@@ -1059,8 +1076,8 @@ cmd_exec() {
       --name)      name="$2"; shift 2 ;;
       --name=*)    name="${1#--name=}"; shift ;;
       --no-flush)  no_flush=true; shift ;;
-      --timeout)   timeout_s="$2"; shift 2 ;;
-      --timeout=*) timeout_s="${1#--timeout=}"; shift ;;
+      --timeout)   [[ $# -ge 2 ]] || die "Missing argument for --timeout."; has_timeout=true; timeout_s="$2"; shift 2 ;;
+      --timeout=*) has_timeout=true; timeout_s="${1#--timeout=}"; shift ;;
       --)          shift; cmd_args+=("$@"); break ;;
       -*)          die "Unknown flag: $1" ;;
       *)           cmd_args+=("$@"); break ;;
@@ -1069,9 +1086,8 @@ cmd_exec() {
 
   [[ ${#cmd_args[@]} -gt 0 ]] || die "Usage: rt exec [--bg] [--name NAME] [--no-flush] [--timeout SECS] [--argv] <command>"
 
-  if [[ -n "$timeout_s" ]]; then
-    [[ "$timeout_s" =~ ^[1-9][0-9]*$ ]] \
-      || die "--timeout takes whole seconds greater than zero, got '$timeout_s'."
+  if [[ "$has_timeout" == true ]]; then
+    _require_timeout_seconds "$timeout_s"
     # A background job is unbounded BY DESIGN — that is what --bg is for — so bounding it would
     # only ever kill the ssh that launched tmux, which says nothing about the job.
     [[ "$bg" == false ]] || die "--timeout and --bg are contradictory: a background job outlives this shell. Use 'rt logs' to check on it."
@@ -1342,8 +1358,8 @@ _exec_sync() {
 # So the bound belongs here rather than in the caller's shell or the remote's: no GNU binary,
 # no PATH assumption, and one exit code that means this and nothing else.
 #
-# 124 is timeout(1)'s conventional code, so a caller that already branched on `timeout`'s status
-# does not have to learn a new one. Granularity is 1s, as in `_run_bounded`.
+# 124 is timeout(1)'s conventional code. Detached fetch uses a shorter poll so the bound does
+# not add a second to each completed chunk.
 # Kill a backgrounded job's children before the job: a function call backgrounded is a subshell,
 # and killing only the subshell leaves the ssh it started holding the pipe open.
 _kill_tree() {   # <pid>
@@ -1353,6 +1369,8 @@ _kill_tree() {   # <pid>
 
 _ssh_bounded() {   # <limit-seconds, or EMPTY for unbounded> <remote-cmd...>
   local limit="$1"; shift
+  local poll=1 ticks_per_second=1
+  if [[ "${1:-}" == --fast-poll ]]; then poll=0.1; ticks_per_second=10; shift; fi
   # Through `_ssh` (so a test can stand in for the transport), backgrounded — which makes `$!`
   # the pid of the subshell a FUNCTION call becomes, not of the ssh it starts. Measured when this
   # was first written: killing that subshell left ssh alive and the bound returned at 3s while
@@ -1376,7 +1394,7 @@ _ssh_bounded() {   # <limit-seconds, or EMPTY for unbounded> <remote-cmd...>
   trap 'RT_EXEC_STOPPED=INT' INT; trap 'RT_EXEC_STOPPED=TERM' TERM; trap 'RT_EXEC_STOPPED=HUP' HUP
   while kill -0 "$pid" 2>/dev/null; do
     [[ -z "$RT_EXEC_STOPPED" ]] || break
-    if [[ -n "$limit" ]] && (( waited >= limit )); then
+    if [[ -n "$limit" ]] && (( waited / ticks_per_second >= limit )); then
       _kill_tree "$pid"
       wait "$pid" 2>/dev/null || true
       trap - INT TERM HUP
@@ -1386,7 +1404,7 @@ _ssh_bounded() {   # <limit-seconds, or EMPTY for unbounded> <remote-cmd...>
       warn "[$RT_PROFILE] Remote command exceeded ${limit}s and the local ssh was killed. The REMOTE process may still be running; this bound is on the wait, not on the work."
       return 124
     fi
-    sleep 1
+    sleep "$poll"
     waited=$((waited + 1))
   done
   # A stop seen inside the loop: kill BEFORE waiting, or the wait below is for the remote command
@@ -2308,6 +2326,7 @@ _fetch_trailer_filter() {  # <token> <outfile>
 
 cmd_fetch() {
   local limit=""
+  local has_timeout=false
   local no_flush=false
   local detached=false
   local mkdirp=false
@@ -2321,8 +2340,8 @@ cmd_fetch() {
         [[ $# -ge 2 ]] || die "Missing argument for --require-file."
         required_files+=("$2"); shift 2 ;;
       --require-file=*) required_files+=("${1#--require-file=}"); shift ;;
-      --timeout) [[ $# -ge 2 ]] || die "Missing argument for --timeout."; limit="$2"; shift 2 ;;
-      --timeout=*) limit="${1#--timeout=}"; shift ;;
+      --timeout) [[ $# -ge 2 ]] || die "Missing argument for --timeout."; has_timeout=true; limit="$2"; shift 2 ;;
+      --timeout=*) has_timeout=true; limit="${1#--timeout=}"; shift ;;
       --) shift; break ;;
       -*) die "Unknown option for fetch: $1" ;;
       *) break ;;
@@ -2341,6 +2360,7 @@ cmd_fetch() {
   Exit: 0 verified · 2 unverifiable (no sha256 tool on one side) · 3 digest MISMATCH
         · 124 the --timeout bound fired · 125 no outcome established · otherwise the
         remote command's own status (and the destination is NOT written)."
+  if [[ "$has_timeout" == true ]]; then _require_timeout_seconds "$limit"; fi
   local dest="$1"; shift
   # One of fetch's own flags written after the local path used to be sent to the remote as part
   # of the command (`rt fetch out.csv "cat x" --no-flush` ran `cat x --no-flush` there).
@@ -2388,8 +2408,6 @@ cmd_fetch() {
   _sync_preflight_for_exec "$no_flush"
 
   if [[ "$detached" == true ]]; then
-    [[ -z "$limit" || "$limit" =~ ^[1-9][0-9]*$ ]] \
-      || die "--timeout takes whole seconds greater than zero, got '$limit'."
     _fetch_detached "$dest" "$command" "$limit"
     return
   fi
@@ -2462,40 +2480,67 @@ _fetch_detached() {  # <dest> <command> <limit-seconds or EMPTY>
   # Unquoted on the remote on purpose, like `_exec_bg`'s log path: the tilde must expand there,
   # and the profile grammar plus digits leave nothing in the name for a shell to act on.
   local stage="~/.rt_logs/${session}"
-  local deadline=""
-  [[ -z "$limit" ]] || deadline=$(( $(date +%s) + limit ))
   local tmp="${dest}.rt-incoming.$$"
 
-  _exec_bg "$(_colab_transfer_cmd "$(_fetch_detached_job "$stage" "$command")")" "$name"
+  _exec_bg "$(_colab_transfer_cmd "$(_fetch_detached_job "$stage" "$command")")" "$name" </dev/null
 
   # A stop from this side is acted on between calls. Unlike a foreground fetch there IS something
   # to stop it with: the job is a tmux session.
   local stopped="" rc=0
   trap 'stopped=INT' INT; trap 'stopped=TERM' TERM
-  _fetch_detached_wait "$dest" "$tmp" "$session" "$stage" "$deadline" || rc=$?
+  _fetch_detached_wait "$dest" "$tmp" "$session" "$stage" "$limit" || rc=$?
   trap - INT TERM
-  rm -f "$tmp" "${tmp}.part"
+  rm -f "$tmp" "${tmp}.part" "${tmp}.trailer"
   return "$rc"
 }
 
 # Wait for the job, copy its payload, settle. Runs under `_fetch_detached`'s traps and reads its
 # `stopped`; split out so every early return passes the one place that clears them.
-_fetch_detached_wait() {  # <dest> <tmp> <session> <stage> <deadline or EMPTY>
-  local dest="$1" tmp="$2" session="$3" stage="$4" deadline="$5"
-  local poll="${RT_FETCH_POLL:-5}" trailer="" misses=0
+_fetch_detached_wait() {  # <dest> <tmp> <session> <stage> <limit-seconds or EMPTY>
+  local dest="$1" tmp="$2" session="$3" stage="$4" limit="$5"
+  local started=$SECONDS poll="${RT_FETCH_POLL:-5}" trailer="" misses=0 ssh_status
+  : > "${tmp}.trailer" || { warn "[$RT_PROFILE] fetch --detached cannot write beside $dest."; return 1; }
 
-  _fd_interrupted() {   # 0 when the wait must end now; says why and leaves the remote tidy
+  _fd_ssh() {
+    if [[ -z "$limit" ]]; then
+      _ssh "$@" </dev/null
+      return
+    fi
+    local remaining=$(( limit - (SECONDS - started) ))
+    (( remaining > 0 )) || return 124
+    ( _ssh_bounded "$remaining" --fast-poll "$@" ) </dev/null
+  }
+
+  _fd_sleep() {
+    local delay="$1"
+    if [[ -n "$limit" ]]; then
+      local remaining=$(( limit - (SECONDS - started) ))
+      (( remaining > 0 )) || return 0
+      if [[ "$delay" =~ ^([0-9]+)(\.[0-9]+)?$ ]] && (( 10#${BASH_REMATCH[1]} >= remaining )); then
+        delay=$remaining
+      fi
+    fi
+    sleep "$delay"
+  }
+
+  _fd_interrupted() {   # nonzero when the wait must end now
     if [[ -n "$stopped" ]]; then
-      if _ssh "tmux kill-session -t '${session}' 2>/dev/null; rm -f ${stage}.out ${stage}.trailer ${stage}.trailer.tmp" </dev/null >/dev/null 2>&1; then
+      if ( _ssh_bounded 10 --fast-poll "tmux kill-session -t '=${session}' && rm -f ${stage}.out ${stage}.trailer ${stage}.trailer.tmp" ) \
+         </dev/null >/dev/null 2>&1; then
         warn "[$RT_PROFILE] fetch --detached stopped from this side (SIG${stopped}): the remote job was killed and its staged payload removed. $dest was NOT written."
       else
-        warn "[$RT_PROFILE] fetch --detached stopped from this side (SIG${stopped}), and $REMOTE_HOST could not be reached to stop the job: it may still be running as $session ('rt -p $RT_PROFILE logs' lists it). $dest was NOT written."
+        warn "[$RT_PROFILE] fetch --detached stopped from this side (SIG${stopped}). Could not confirm that $session was stopped and cleaned up. Inspect it with 'rt -p $RT_PROFILE logs $session'. $dest was NOT written."
       fi
       [[ "$stopped" == INT ]] && return 130
       return 143
     fi
-    if [[ -n "$deadline" ]] && (( $(date +%s) >= deadline )); then
-      warn "[$RT_PROFILE] fetch --detached: the --timeout bound ended the wait. $dest was NOT written. The remote job $session was left running ('rt -p $RT_PROFILE logs' lists it); once it is done its payload is ${stage}.out on $REMOTE_HOST."
+    if [[ -n "$limit" ]] && { [[ "${1:-0}" -eq 124 ]] || (( SECONDS - started >= limit )); }; then
+      warn "[$RT_PROFILE] fetch --detached: the --timeout bound ended the wait. $dest was NOT written."
+      if [[ -n "$trailer" ]]; then
+        warn "[$RT_PROFILE] The finished payload remains at ${stage}.out on $REMOTE_HOST."
+      else
+        warn "[$RT_PROFILE] The remote job $session was left running ('rt -p $RT_PROFILE logs' lists it); once it is done its payload is ${stage}.out on $REMOTE_HOST."
+      fi
       return 124
     fi
     return 0
@@ -2503,15 +2548,19 @@ _fetch_detached_wait() {  # <dest> <tmp> <session> <stage> <deadline or EMPTY>
 
   # Unreachable is not "not done": a failed check is counted and said, never read as an answer.
   while :; do
-    if trailer="$(_ssh "cat ${stage}.trailer 2>/dev/null; true" </dev/null 2>/dev/null)"; then
+    _fd_interrupted || return $?
+    ssh_status=0
+    _fd_ssh "cat ${stage}.trailer 2>/dev/null; true" > "${tmp}.trailer" 2>/dev/null || ssh_status=$?
+    _fd_interrupted "$ssh_status" || return $?
+    if (( ssh_status == 0 )); then
       misses=0
+      trailer=$(<"${tmp}.trailer")
       [[ -z "$trailer" ]] || break
     else
       misses=$((misses + 1))
       (( misses != 3 )) || warn "[$RT_PROFILE] $REMOTE_HOST has not answered three checks in a row. The job runs on the remote regardless; still waiting for it."
     fi
-    _fd_interrupted || return $?
-    sleep "$poll"
+    _fd_sleep "$poll"
   done
 
   local t_rc t_dig t_len
@@ -2523,8 +2572,8 @@ _fetch_detached_wait() {  # <dest> <tmp> <session> <stage> <deadline or EMPTY>
   if (( t_rc != 0 )); then
     # The job keeps its full log. Read a bounded tail during staging cleanup so the cause is
     # visible even to a caller that never opens the log.
-    _ssh "tail -c 8192 ${stage}.log 2>/dev/null; rm -f ${stage}.out ${stage}.trailer" \
-      </dev/null >&2 2>/dev/null || true
+    _fd_ssh "tail -c 8192 ${stage}.log 2>/dev/null; rm -f ${stage}.out ${stage}.trailer" \
+      >&2 2>/dev/null || true
     _fetch_report_command_failure "$dest" "$t_rc"
     warn "[$RT_PROFILE] fetch --detached job log available via: rt -p $RT_PROFILE logs $session"
     return "$t_rc"
@@ -2539,7 +2588,11 @@ _fetch_detached_wait() {  # <dest> <tmp> <session> <stage> <deadline or EMPTY>
     _fd_interrupted || return $?
     want=$(( t_len - off )); (( want <= chunk )) || want=$chunk
     got=0
-    if _ssh "$(_colab_transfer_cmd "tail -c +$((off + 1)) ${stage}.out | head -c ${want}")" </dev/null > "${tmp}.part" 2>/dev/null; then
+    ssh_status=0
+    _fd_ssh "$(_colab_transfer_cmd "tail -c +$((off + 1)) ${stage}.out | head -c ${want}")" \
+      > "${tmp}.part" 2>/dev/null || ssh_status=$?
+    _fd_interrupted "$ssh_status" || return $?
+    if (( ssh_status == 0 )); then
       got="$(wc -c < "${tmp}.part" | tr -d ' ')"
     fi
     if [[ "$got" -eq "$want" ]]; then
@@ -2551,7 +2604,7 @@ _fetch_detached_wait() {  # <dest> <tmp> <session> <stage> <deadline or EMPTY>
         return 125
       fi
       (( chunk <= 262144 )) || chunk=$((chunk / 2))
-      sleep "${RT_FETCH_RETRY_WAIT:-2}"
+      _fd_sleep "${RT_FETCH_RETRY_WAIT:-2}"
     fi
   done
   rm -f "${tmp}.part"
@@ -2560,8 +2613,8 @@ _fetch_detached_wait() {  # <dest> <tmp> <session> <stage> <deadline or EMPTY>
   _fetch_settle "$dest" "$tmp" 0 "$t_rc" "$t_dig" "$t_len" || settle=$?
   if (( settle == 0 )); then
     # Delivered: the job leaves nothing behind. A failure keeps its log for `rt logs`.
-    _ssh "rm -f ${stage}.out ${stage}.trailer ${stage}.log ${stage}.log.rc ${stage}.sh" </dev/null >/dev/null 2>&1 \
-      || warn "[$RT_PROFILE] fetch delivered $dest, but $REMOTE_HOST could not be reached to remove the staged copy (${stage}.out)."
+    _fd_ssh "rm -f ${stage}.out ${stage}.trailer ${stage}.log ${stage}.log.rc ${stage}.sh" >/dev/null 2>&1 \
+      || warn "[$RT_PROFILE] fetch delivered $dest, but removal of the staged copy (${stage}.out) was not confirmed."
   fi
   return "$settle"
 }

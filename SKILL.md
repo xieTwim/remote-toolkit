@@ -220,6 +220,9 @@ rt -p host/work exec --no-flush --argv sh -s -- 'runs/trial A' < ./analyze.sh
 
 The bound is on the **wait**, not on the work: `rt` kills the local `ssh`, which does not reliably kill the remote process. It says so when it fires. If you need the remote side to stop too, run it with `--bg` and kill the tmux session.
 
+To capture machine-readable output, write stdout to the data file and stderr to a separate log.
+SSH host-key notices and `rt` diagnostics go to stderr.
+
 **A large `exec` payload can be cut, and `rt` can report only the half it can see.** A stream carries no statement about its own completeness (a multi-file pull through one `exec` once returned 1 of 7 files with exit 0). Two things make that checkable:
 
 - The remote command is followed by a **trailer** the remote shell writes after it exits. If the stream ends without it, `exec` prints `output is TRUNCATED` and exits **125** — "no outcome established", beside the 124 already used for the bound. A real transport status is never replaced by 125; a genuine `ssh` failure keeps its own.
@@ -258,8 +261,9 @@ ssh session. When the command walks thousands of files on a slow filesystem, or 
 sessions after a minute, the session ends first: 0 bytes, "Connection closed by remote host", exit
 125 or 255. `fetch --detached` runs the command as a background job on the remote (it shows in
 `rt logs`), asks in short calls whether it has finished, and copies its output back in pieces,
-asking again for a piece that was cut. Verification and exit codes are `fetch`'s. `--timeout`
-bounds the wait and leaves the job running; a stop from this side kills the job.
+asking again for a piece that was cut. `--timeout` starts after launch and bounds polling,
+retries, and downloads. On timeout, the job can finish and its staged output stays on the remote.
+A stop from this side asks the remote to kill the job.
 
 The remote stages the payload, digests it **there**, streams it, and reports the digest in the
 trailer; `rt` digests what actually arrived and renames into place **only on a match**. So a cut

@@ -211,6 +211,7 @@ chk "3 sourcing rt does not execute main (this file depends on it)" 0
 # ones: `exec` warned and ran anyway, `slurm submit` aborted. Codes: 0 flushed, 2 could not, 3
 # timed out.
 _sync_status() { echo "${FAKE_STATUS:-active}"; }
+_sync_identifier() { echo sync_fixture; }
 _run_bounded()  { return "${FAKE_BOUNDED_RC:-0}"; }
 
 FAKE_STATUS=paused; _sync_flush >/dev/null 2>&1; rc=$?
@@ -499,6 +500,8 @@ else
       [ "$(_sync_status)" = "active" ] && break
       sleep 1
     done
+    RT_FLUSH_TIMEOUT=5 _sync_flush >/dev/null 2>&1; rc=$?
+    chk "8b1 a real local session can be flushed by its exact identifier" "$([ "$rc" = 0 ] && echo 0 || echo 1)" "rc=$rc"
     rm -f "$SCRATCH/live2/a"/*.txt      # one-sided root emptying
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
       [ "$(_sync_status)" = "halted" ] && break
@@ -1053,6 +1056,8 @@ _ssh_test() { return 0; }; _has_sync() { return 1; }; load_config() { :; }
 chk "14e --timeout rejects a non-numeric bound" "$([ $? -ne 0 ] && echo 0 || echo 1)"
 ( cmd_exec --timeout 0 "echo hi" ) >/dev/null 2>&1
 chk "14f --timeout rejects zero" "$([ $? -ne 0 ] && echo 0 || echo 1)"
+( cmd_exec --timeout= "echo hi" ) >/dev/null 2>&1
+chk "14f1 an explicit empty timeout cannot silently become an unlimited exec" "$([ $? -ne 0 ] && echo 0 || echo 1)"
 ( cmd_exec --bg --timeout 5 "echo hi" ) >/dev/null 2>&1
 chk "14g --timeout with --bg is refused (a background job outlives this shell)" \
     "$([ $? -ne 0 ] && echo 0 || echo 1)"
@@ -1925,10 +1930,39 @@ chk "18y7 a failed detached fetch surfaces remote stderr and keeps its status" \
 
 # A job still running at the bound: the wait ends, nothing is written, the job is named.
 _exec_bg() { return 0; }
-t0=$(date +%s); RT_FETCH_POLL=1 cmd_fetch --detached --timeout 1 "$D/det-late.csv" "sleep 600" 2>"$E18"; rc=$?; t1=$(date +%s)
+t0=$(date +%s); RT_FETCH_POLL=8 cmd_fetch --detached --timeout 1 "$D/det-late.csv" "sleep 600" 2>"$E18"; rc=$?; t1=$(date +%s)
 chk "18y8 --timeout ends the wait (124) on a job that has not finished, and names it" \
     "$([ "$rc" = 124 ] && [ ! -e "$D/det-late.csv" ] && [ $((t1 - t0)) -le 5 ] && grep -q 'left running' "$E18" && echo 0 || echo 1)" "rc=$rc after $((t1 - t0))s"
+
+_ssh() { sleep 8; }
+t0=$(date +%s); cmd_fetch --detached --timeout 1 "$D/det-stuck-check.csv" true 2>"$E18"; rc=$?; t1=$(date +%s)
+chk "18y8a the detached timeout bounds a stalled status probe" \
+    "$([ "$rc" = 124 ] && [ ! -e "$D/det-stuck-check.csv" ] && [ $((t1 - t0)) -le 5 ] && [ "$(leftovers)" = 0 ] && echo 0 || echo 1)" "rc=$rc after $((t1 - t0))s"
 _exec_bg() { ( cd "$REMOTE_DIR" && HOME="$DH" sh -c "$1" ) > "$DH/.rt_logs/job.log" 2>&1; return 0; }
+_ssh() {
+  case "$1" in *'tail -c +'*) printf partial; sleep 8 ;; *) HOME="$DH" sh -c "$1" ;; esac
+}
+printf 'original\n' > "$D/det-stuck-chunk.csv"
+t0=$(date +%s)
+cmd_fetch --detached --timeout 2 "$D/det-stuck-chunk.csv" 'cat one.csv' 2>"$E18"; rc=$?; t1=$(date +%s)
+chk "18y8b a stalled chunk times out, preserves the original destination and keeps the staged payload" \
+    "$([ "$rc" = 124 ] && [ "$(cat "$D/det-stuck-chunk.csv")" = original ] && [ $((t1 - t0)) -le 6 ] \
+       && [ "$(leftovers)" = 0 ] && [ "$(staged)" = 2 ] && grep -q 'finished payload remains' "$E18" && echo 0 || echo 1)" "rc=$rc after $((t1 - t0))s $(cat "$E18")"
+
+_ssh() { HOME="$DH" sh -c "$1"; }
+cmd_fetch --detached --timeout 5 "$D/det-bounded.csv" 'cat one.csv' 2>"$E18"; rc=$?
+chk "18y8c a bounded detached fetch can still verify and deliver normally" \
+    "$([ "$rc" = 0 ] && cmp -s "$D/det-bounded.csv" "$REMOTE_DIR/one.csv" && echo 0 || echo 1)" "rc=$rc $(cat "$E18")"
+rm -f "$DH"/.rt_logs/*
+
+(
+  stopped=TERM
+  _ssh() { printf '%s\n' "$1" > "$SCRATCH/det-stop-command"; return 1; }
+  _fetch_detached_wait "$D/det-stopped.csv" "$SCRATCH/det-stop" rt_h_p_bg_fetch-1 /tmp/rt-test-stage 5
+) 2>"$E18"; rc=$?
+chk "18y8d cancellation targets the exact tmux session and reports an unconfirmed stop" \
+    "$([ "$rc" = 143 ] && grep -qF "tmux kill-session -t '=rt_h_p_bg_fetch-1' && rm" "$SCRATCH/det-stop-command" \
+       && grep -q 'Could not confirm' "$E18" && echo 0 || echo 1)" "rc=$rc $(cat "$E18")"
 
 # Altered in transit: every piece has the right length, and only the digest can tell.
 _ssh() { case "$1" in *'tail -c'*) HOME="$DH" sh -c "$1" | tr 'a-z' 'A-Z'; return 0 ;; esac; HOME="$DH" sh -c "$1"; }
@@ -1967,24 +2001,42 @@ RT_PROFILE="h/p"; _init_profile
 REMOTE_HOST="stub-host"; REMOTE_DIR="$SCRATCH/proj"
 C18="$SCRATCH/calls18"; FAKE_SYNC18=active; FAKE_SSH18=up
 mutagen() {
+  if [[ "$1 $2" == 'sync list' && "$*" == *'.Identifier'* ]]; then
+    printf 'mutagen sync identify\n' >> "$C18"
+    printf 'sync_fixture\n'
+    return
+  fi
   printf 'mutagen %s\n' "$1 $2" >> "$C18"
   case "$1 $2" in
     'sync list')
       case "$FAKE_SYNC18" in
-        active) printf 'false|Watching|true|true|true|1|1|10|1|\n' ;;
+        active|vanished-on-flush) printf 'false|Watching|true|true|true|1|1|10|1|\n' ;;
+        lost|removed)
+          if [ "$(grep -cx 'mutagen sync list' "$C18")" = 1 ]; then
+            printf 'false|Watching|true|true|true|1|1|10|1|\n'
+          else
+            [ "$FAKE_SYNC18" = removed ]
+          fi ;;
         paused) printf 'true|Disconnected|false|false||||||\n' ;;
         unknown) return 1 ;;
       esac ;;
-    'sync flush') return 0 ;;
+    'sync flush')
+      if [[ "$3" == sync_fixture ]]; then
+        printf 'mutagen flushed exact ID\n' >> "$C18"
+        [[ "$FAKE_SYNC18" != vanished-on-flush ]]
+      else
+        return 0  # A Mutagen selector flush succeeds even after its session disappears.
+      fi ;;
     *) return 1 ;;
   esac
 }
 _ssh() {
   if [[ "$1" == 'echo ok' ]]; then
     printf 'ssh probe\n' >> "$C18"
-    [[ "$FAKE_SSH18" == up ]]
+    [[ "$FAKE_SSH18" != down ]]
   else
     printf 'ssh payload\n' >> "$C18"
+    [[ "$FAKE_SSH18" != notice ]] || printf 'Warning: Permanently added host key\n' >&2
     sh -c "$1"
   fi
 }
@@ -1992,8 +2044,38 @@ _ssh() {
 cmd_fetch "$D/default.csv" "cat $REMOTE_DIR/one.csv" 2>"$E18"; rc=$?
 chk "18q fetch still flushes by default before delivering a verified payload" \
     "$([ "$rc" = 0 ] && cmp -s "$REMOTE_DIR/one.csv" "$D/default.csv" \
-       && awk '/^mutagen sync flush$/{flushed=1} /^ssh payload$/{if(flushed) ok=1} END{exit !ok}' "$C18" \
+       && awk '/^mutagen flushed exact ID$/{flushed=1} /^ssh payload$/{if(flushed) ok=1} END{exit !ok}' "$C18" \
        && echo 0 || echo 1)" "rc=$rc calls='$(cat "$C18")'"
+
+for FAKE_SYNC18 in lost removed; do
+  : > "$C18"
+  (cmd_fetch "$D/raced-$FAKE_SYNC18.csv" 'cat one.csv') 2>"$E18"; rc=$?
+  chk "18q1 fetch refuses when an observed session becomes $FAKE_SYNC18" \
+      "$([ "$rc" != 0 ] && [ ! -e "$D/raced-$FAKE_SYNC18.csv" ] && ! grep -q 'ssh payload' "$C18" \
+         && grep -q 'Sync could NOT be flushed' "$E18" && echo 0 || echo 1)" "rc=$rc calls='$(cat "$C18")'"
+done
+
+FAKE_SYNC18=vanished-on-flush; : > "$C18"
+(cmd_fetch "$D/vanished-on-flush.csv" 'cat one.csv') 2>"$E18"; rc=$?
+chk "18q1b the flush refuses a session that disappears after identification" \
+    "$([ "$rc" = 1 ] && grep -q 'mutagen flushed exact ID' "$C18" && ! grep -q 'ssh payload' "$C18" && echo 0 || echo 1)" \
+    "rc=$rc calls='$(cat "$C18")'"
+
+for timeout_value in '' 0 -1 invalid 99999999999999999999; do
+  : > "$C18"
+  (cmd_fetch --timeout="$timeout_value" "$D/invalid-timeout.csv" 'cat one.csv') 2>"$E18"; rc=$?
+  chk "18q2 fetch rejects timeout '$timeout_value' before SSH or Mutagen" \
+      "$([ "$rc" = 1 ] && [ ! -s "$C18" ] && grep -q 'whole seconds' "$E18" && echo 0 || echo 1)" "rc=$rc $(cat "$E18")"
+done
+
+FAKE_SYNC18=none; FAKE_SSH18=notice; : > "$C18"
+(load_config() { :; }; cmd_exec "printf 'x'; exit 7") >"$SCRATCH/notice18.out" 2>"$E18"; rc=$?
+printf 'x' > "$SCRATCH/notice18.expected"
+chk "18q3 session-less exec keeps the SSH warning on stderr and returns exact bytes and status" \
+    "$([ "$rc" = 7 ] && cmp -s "$SCRATCH/notice18.out" "$SCRATCH/notice18.expected" \
+       && grep -q '^Warning: Permanently added' "$E18" && [ "$(grep -cx 'mutagen sync list' "$C18")" = 1 ] \
+       && echo 0 || echo 1)" "rc=$rc $(cat "$E18")"
+FAKE_SSH18=up
 
 for FAKE_SYNC18 in paused unknown; do
   : > "$C18"

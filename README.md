@@ -119,6 +119,8 @@ rt -p hpc/train fetch --mkdir new/dir/one.csv 'cat /data/runs/one.csv'   # creat
 preflight even when sync is paused or unknown, and runs against the remote files as they stand.
 SSH reachability and digest checks still apply. Use this when the remote inputs are already
 correct; it does not establish that local edits have arrived. `fetch --timeout N` bounds the wait.
+For `fetch --detached`, the timer starts after the job launches and covers status checks, retries,
+and downloads. On timeout, a running job can finish and its staged output remains on the remote.
 
 If the remote command fails, `fetch` reports its exit status. Detached fetches also show the
 available end of the job log on stderr and give the command to read the full log.
