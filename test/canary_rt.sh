@@ -799,6 +799,19 @@ chk "11h ... and the documented ARRAY form still yields exactly its elements" \
        && [ "$(wc -l <<< "$out" | tr -d ' ')" -eq $(( ${#RT_DEFAULT_IGNORES[@]} + 2 )) ] && echo 0 || echo 1)" \
     "lines=$(wc -l <<< "$out" | tr -d ' ') expected=$(( ${#RT_DEFAULT_IGNORES[@]} + 2 ))"
 
+out=$(REMOTE_HOST=fixture; REMOTE_DIR=/remote; LOCAL_DIR=/local
+  mutagen() { printf '%s\n' "$@"; }
+  MUTAGEN_REMOTE_FILE_MODE=0640 MUTAGEN_REMOTE_DIRECTORY_MODE=0750 _sync_create)
+chk "11i create applies configured modes to the remote endpoint only" \
+    "$(grep -qFx -- '--default-file-mode-beta=0640' <<< "$out" \
+       && grep -qFx -- '--default-directory-mode-beta=0750' <<< "$out" \
+       && [ "$(grep -c '^--default-.*-mode' <<< "$out")" -eq 2 ] && echo 0 || echo 1)" "$out"
+out=$(REMOTE_HOST=fixture; REMOTE_DIR=/remote; LOCAL_DIR=/local
+  mutagen() { printf '%s\n' "$@"; }
+  MUTAGEN_REMOTE_FILE_MODE= MUTAGEN_REMOTE_DIRECTORY_MODE= _sync_create)
+chk "11j unset remote modes leave Mutagen's defaults in effect" \
+    "$(grep -q '^--default-.*-mode' <<< "$out" && echo 1 || echo 0)" "$out"
+
 # ── 12. a bloated sync set is named BEFORE it becomes latency ────────────────
 #
 # A courier bucket degrades silently as finished handoffs pile up. Measured 2026-08-01: 10,292
@@ -1141,6 +1154,33 @@ $(_local_digests sub/cfg.yaml)"
 out=$( cmd_verify --timeout 0 launch.sh sub/cfg.yaml 2>&1 ); rc=$?
 chk "15d a path absent on the remote is reported as absent, not as a mismatch" \
     "$([ "$rc" = 3 ] && grep -q 'launch.sh.*absent' <<< "$out" && echo 0 || echo 1)" "rc=$rc"
+
+(
+  _run_bounded() { printf '%s\n' "$*" > "$SCRATCH/flush15"; }
+  cmd_sync flush --timeout 0 launch.sh
+) >/dev/null 2>&1
+chk "15d1 a requested flush cycle cannot certify an absent file" \
+    "$([ $? -eq 3 ] && grep -q 'sync flush --label-selector rt-host=h,rt-profile=p --skip-wait' "$SCRATCH/flush15" \
+        && echo 0 || echo 1)"
+(
+  _run_bounded() { printf '%s\n' requested; FAKE_REMOTE="$(_mk_remote launch.sh)"; }
+  cmd_sync flush --timeout 0 launch.sh
+) >"$SCRATCH/flush15-match" 2>/dev/null
+chk "15d2 path-scoped flush verifies after requesting the cycle" \
+    "$([ $? -eq 0 ] && grep -qx 'requested' "$SCRATCH/flush15-match" && echo 0 || echo 1)"
+(
+  _run_bounded() { return 124; }
+  FAKE_REMOTE="$(_mk_remote launch.sh)"
+  cmd_sync flush --timeout 0 launch.sh
+) >/dev/null 2>&1
+chk "15d3 a failed request to start sync is blocked even if the files match" \
+    "$([ $? -eq 2 ] && echo 0 || echo 1)"
+(
+  _run_bounded() { printf '%s\n' unexpected; }
+  cmd_sync flush --timeout 0 missing.sh
+) >"$SCRATCH/flush15-invalid" 2>/dev/null
+chk "15d4 an invalid file path is rejected before requesting a cycle" \
+    "$([ $? -eq 2 ] && [ ! -s "$SCRATCH/flush15-invalid" ] && echo 0 || echo 1)"
 
 # The remote holds the right BYTES under the wrong NAMES. Worth pinning on its own: "both files
 # are present and every digest I expected exists somewhere" is the shape a sloppier check would
@@ -1537,6 +1577,22 @@ _exec_sync 'echo kept # a trailing comment' >"$O" 2>"$E"; rc=$?
 chk "17t ... and so does one that ends in a comment" \
     "$([ "$rc" = 0 ] && [ "$(cat "$O")" = "kept" ] && echo 0 || echo 1)" "rc=$rc out='$(cat "$O")' stderr='$(cat "$E")'"
 
+load_config() { :; }
+_sync_preflight_for_exec() { :; }
+exec_args=("" "two words" "single'quote" $'line one\nline two' 'literal $var' 'semicolon; text')
+printf '<%s>\n' "${exec_args[@]}" > "$SCRATCH/exec-argv-expected"
+cmd_exec --argv bash -c 'printf "<%s>\n" "$@"' fixture "${exec_args[@]}" >"$O" 2>"$E"; rc=$?
+chk "17u exec --argv preserves command strings and every argument, including an empty one" \
+    "$([ "$rc" = 0 ] && cmp -s "$SCRATCH/exec-argv-expected" "$O" && [ ! -s "$E" ] && echo 0 || echo 1)" \
+    "rc=$rc out='$(cat "$O")' stderr='$(cat "$E")'"
+pattern="rt-argv-process-probe-$$-${RANDOM}"
+cmd_exec --argv pgrep -f "$pattern" >"$O" 2>"$E"; rc=$?
+chk "17v an exact-argument process lookup excludes the rt wrapper" \
+    "$([ "$rc" = 1 ] && [ ! -s "$O" ] && [ ! -s "$E" ] && echo 0 || echo 1)" "rc=$rc out='$(cat "$O")'"
+cat "$SCRATCH/bin17.dat" | cmd_exec --argv cat >"$O" 2>"$E"; rc=$?
+chk "17w decoding the exact arguments leaves stdin and stdout byte-exact" \
+    "$([ "$rc" = 0 ] && cmp -s "$SCRATCH/bin17.dat" "$O" && echo 0 || echo 1)" "rc=$rc"
+
 # ── 18. verified bulk transfer: `fetch` and `push` ───────────────────────────
 #
 # `exec`'s trailer made truncation VISIBLE and block 17 scores that. This block scores the half
@@ -1570,6 +1626,17 @@ printf 'a\000b\nno-trailing-newline' > "$REMOTE_DIR/bin.dat"
 cmd_fetch "$D/bin.out" "cat $REMOTE_DIR/bin.dat" 2>"$E18"
 chk "18c the payload is byte-exact through fetch (NULs, no trailing newline)" \
     "$(cmp -s "$REMOTE_DIR/bin.dat" "$D/bin.out" && echo 0 || echo 1)"
+
+printf 'old\n' > "$D/gated.txt"
+: > "$REMOTE_DIR/one.done"
+cmd_fetch --require-file one.done --require-file="second's done" "$D/gated.txt" 'touch ran; printf new' 2>"$E18"; rc=$?
+chk "18c1 fetch checks every marker before the remote command runs" \
+    "$([ "$rc" = 66 ] && grep -qF "second's done" "$E18" && [ ! -e "$REMOTE_DIR/ran" ] \
+        && [ "$(cat "$D/gated.txt")" = old ] && echo 0 || echo 1)" "rc=$rc"
+: > "$REMOTE_DIR/second's done"
+cmd_fetch --require-file one.done --require-file="second's done" "$D/gated.txt" 'touch ran; printf new' 2>"$E18"; rc=$?
+chk "18c2 with every marker present, fetch verifies and installs the output" \
+    "$([ "$rc" = 0 ] && [ -e "$REMOTE_DIR/ran" ] && [ "$(cat "$D/gated.txt")" = new ] && echo 0 || echo 1)" "rc=$rc"
 
 # THE REGRESSION, and the reason this verb exists. A cut stream reaches no trailer. Under `exec`
 # this is a 125 nobody reads; here the destination must simply not appear.
@@ -2156,13 +2223,15 @@ chk "23c ... and the message is about the ssh link, not about connecting sync fi
 set +e; source "$RT" 2>/dev/null; set +e
 C="$SCRATCH/colab"; mkdir -p "$C/bin" "$C/home/.ssh"
 export RT_COLAB_SSH_DIR="$C/home/.ssh/rt-colab.d" RT_COLAB_KEY="$C/home/.ssh/key" \
-       RT_SSH_CONFIG="$C/home/.ssh/config" RT_COLAB_POLL_WAIT=0 RT_COLAB_FIRST_SSH_WAIT=0 RT_COLAB_CLI_LOG="$C/colab.log" RT_COLAB_ADOPT_WAIT=2 RT_COLAB_ADOPT_POLL=1 CSTUB="$C" RT_COLAB_BIN="$C/bin/colab" \
+       RT_SSH_CONFIG="$C/home/.ssh/config" RT_COLAB_POLL_WAIT=0 RT_COLAB_FIRST_SSH_WAIT=0 RT_COLAB_ADOPT_WAIT=2 RT_COLAB_ADOPT_POLL=1 CSTUB="$C" RT_COLAB_BIN="$C/bin/colab" \
        RT_COLAB_KEEP=0   # no keeper process from up here; 24r turns it on where it tests it
 : > "$C/home/.ssh/key"; : > "$C/home/.ssh/key.pub"
 cat > "$C/bin/colab" <<'STUB'
 #!/usr/bin/env bash
 # Stub google-colab-cli: calls are logged to $CSTUB/calls; the account's runtimes are the lines of $CSTUB/backend.
 cfg=""; [ "$1" = --config ] && { cfg="$2"; shift 2; }
+private_log=0
+if [ "$1" = --logtostderr ]; then private_log=1; shift; fi
 echo "$*" >> "$CSTUB/calls"
 case "$1" in
   version)  echo "Version: 0.8.0" ;;
@@ -2170,7 +2239,9 @@ case "$1" in
   ssh)      if [ -n "${CSTUB_UNSAFE:-}" ]; then echo "SSH-2.0-bridged"; exit 0; fi
             echo "[colab] session 'x' not found. Run \`colab sessions\` to list active sessions." >&2; exit 2 ;;
   new)      [ -n "${CSTUB_NEW_FAIL:-}" ] && exit 1
-            echo "2026-11-24 00:00:00,000 - colab_cli.client - DEBUG - Request: GET https://colab.research.google.com/tun/m/assign?nbh=hash-$3&variant=DEFAULT&accelerator=NONE" >> "$RT_COLAB_CLI_LOG"
+            if [ "$private_log" = 1 ]; then
+              echo "2026-11-24 00:00:00,000 - colab_cli.client - DEBUG - Request: GET https://colab.research.google.com/tun/m/assign?nbh=hash-$3&variant=DEFAULT&accelerator=NONE" >&2
+            fi
             [ -n "${CSTUB_NEW_TIMEOUT:-}" ] && { echo "ReadTimeout: HTTPSConnectionPool(host='colab.research.google.com', port=443): Read timed out." >&2; exit 1; }
             [ -n "${CSTUB_NEW_REFUSE:-}" ] && { echo "ColabRequestError: Failed to issue request POST: Service Unavailable" >&2; exit 1; }
             [ -n "${CSTUB_NEW_FAIL_FOR:-}" ] && [ "$3" = "$CSTUB_NEW_FAIL_FOR" ] && exit 1
@@ -2202,6 +2273,12 @@ cat > "$C/bin/fakepy" <<'FAKEPY'
 shift 3   # -I -c <code>
 url=$1 cfg=$2 name=$3
 echo "$url" >> "$CSTUB/adopt_urls"
+if [ -z "$name" ]; then
+  request=${url#*nbh=hash-}; request=${request%%&*}
+  ep="m-s-late-$request"
+  if grep -qxF "$ep" "$CSTUB/backend"; then echo "RT_ASSIGNED $ep"; else echo RT_NO_ASSIGNMENT; fi
+  exit 0
+fi
 n=$(( $(grep -c . "$CSTUB/adopt_urls") ))
 if [ -n "${CSTUB_ADOPT_AFTER:-}" ] && [ "$n" -ge "$CSTUB_ADOPT_AFTER" ]; then
   ep="m-s-late-$name"; echo "$ep" >> "$CSTUB/backend"
@@ -2486,9 +2563,18 @@ chk "24p2 a timed-out request that Colab allocated later is taken over: recorded
 unset CSTUB_ADOPT_AFTER
 fresh_colab; export CSTUB_NEW_TIMEOUT=1
 ( _colab_up t14 ) >/dev/null 2>"$C/err"; rc=$?
-chk "24p3 a timed-out request still unallocated after the window fails and leaves nothing; it was asked about the whole window" \
-    "$([ $rc != 0 ] && [ ! -e "$RT_HOME/colab-t14" ] && [ "$(grep -c . "$C/adopt_urls")" = 3 ] && echo 0 || echo 1)" \
+chk "24p3 failed up keeps only the timed-out request, and points to ls" \
+    "$([ $rc != 0 ] && [ ! -e "$RT_HOME/colab-t14" ] && [ "$(grep -c . "$C/adopt_urls")" = 3 ] \
+        && grep -q 'checks for a late allocation' "$C/err" && ! grep -q 'nbh=hash-t14' "$C/err" && echo 0 || echo 1)" \
     "rc=$rc asks=$(grep -c . "$C/adopt_urls" 2>/dev/null) $(tail -n 1 "$C/err")"
+printf '%s\n' m-s-late-t14 m-s-foreign > "$C/backend"
+printf '%s\n' untrusted 'https://example.invalid/tun/m/assign?nbh=hash-foreign' \
+  > "$RT_HOME/.rt/_colab/pending/$(date +%s).untrusted"
+out=$(_colab_ls 2>"$C/err"); rc=$?
+chk "24p5 ls identifies the late allocation by request and leaves unrelated runtimes alone" \
+    "$([ "$rc" = 0 ] && grep -q '^late allocation: m-s-late-t14 .*request t14' <<<"$out" \
+       && grep -q '^not ours: m-s-foreign' <<<"$out" && [ ! -e "$RT_HOME/colab-t14" ] \
+       && [ "$(grep -c . "$C/adopt_urls")" = 4 ] && ! grep -q '^stop' "$C/calls" && echo 0 || echo 1)" "$out"
 unset CSTUB_NEW_TIMEOUT
 fresh_colab; export CSTUB_NEW_REFUSE=1
 ( _colab_up t15 ) >/dev/null 2>&1; rc=$?

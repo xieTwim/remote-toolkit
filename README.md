@@ -68,7 +68,16 @@ Then refer to it as `hpc/train`:
 
 Disconnecting only terminates the sync session. Your local replica at `~/Work/Remote/hpc/train/` is preserved — say "connect hpc/train" to reconnect. To add another workspace on the same cluster (e.g. `hpc/eval`), CC just creates a new `<profile>.conf` under `~/.config/remote-toolkit/hpc/`; the existing `host.conf` is reused.
 
-### A flush is not a proof of arrival
+Use `exec --argv` to pass exact arguments to a program, including arguments with spaces
+and empty arguments. The wrapper keeps those arguments out of its process command line,
+so `pgrep -f` can search for a literal pattern without matching the wrapper. The remote
+needs `base64` to decode the arguments.
+
+```bash
+rt -p hpc/train exec --argv bash -c 'printf "%s\n" "$1"' bash 'two words'
+```
+
+### Verify that files arrived
 
 `rt sync flush` forces a synchronization **cycle**. It does not compare content, and it does not
 prove the two sides are equal — confirmed against the real engine, a session with an unresolved
@@ -81,9 +90,11 @@ or copy it into place — assert it:
 
 ```bash
 rt -p hpc/train verify train.py configs/run.yaml
+rt -p hpc/train flush --timeout 60 train.py configs/run.yaml
 ```
 
-It hashes those paths on both sides and waits until they match (default 60s). `0` = equal and
+Both commands hash those paths on both sides and wait until they match (default 60s).
+`flush` with paths also requests a sync cycle before checking. `0` = equal and
 stable, `2` = blocked or unverifiable (bad/ignored path, sync not propagating, no hashing tool),
 `3` = still different at the deadline. A `3` means non-arrival; it is **not** a promise that sync
 is still working on it.
@@ -110,9 +121,15 @@ SSH reachability and digest checks still apply. Use this when the remote inputs 
 correct; it does not establish that local edits have arrived. `fetch --timeout N` bounds the wait.
 
 If the remote command fails, `fetch` reports its exit status. Detached fetches also show the
-available end of the job log on stderr and give the command to read the full log. For a run
-directory that is still being written, check the run's completion markers before fetching an
-archive. The digest verifies the bytes transferred, while the markers establish run completion.
+available end of the job log on stderr and give the command to read the full log.
+
+Use `--require-file` to check a producer's completion marker before fetching a run archive.
+A missing marker exits 66 before the archive command runs. Repeat the flag for multiple
+markers. Use markers that the producer writes after it finishes writing the archived files.
+
+```bash
+rt -p hpc/train fetch --require-file runs/trial/done.json trial.tar 'tar -cf - runs/trial'
+```
 
 ### What does not sync
 
@@ -168,9 +185,10 @@ What `rt colab` adds over writing the ssh alias by hand:
   command and under half a core of CPU; an open connection alone does not count. `rt colab down
   NAME` releases it at once and confirms it has left the account.
 - **Other runtimes on the account are left alone.** `rt colab ls` lists them as `not ours`.
-- **A request the CLI gave up on is not left billing.** When `colab new` times out, rt asks Colab
-  for up to 10 minutes, by that request's own id, whether it made the runtime anyway, and if so
-  takes it over with its watchdog.
+- **Late allocations.** When `colab new` times out, rt checks that request for up to 10 minutes
+  and installs a watchdog if it finds the runtime. For the following 48 hours,
+  `rt colab ls` can match an otherwise unknown runtime to the earlier request and show it as
+  `late allocation`. Release it in Colab's Manage sessions panel.
 - **Several runtimes as one set.** `rt colab up etl --count 5` makes etl-1 to etl-5, all or
   nothing; `rt colab exec etl --bg --name JOB 'COMMAND'` runs a command on each with `RT_SHARD`
   and `RT_SHARDS` set; `rt colab down --set etl` releases them all.

@@ -26,6 +26,9 @@ REMOTE_DIR="/home/user/project"
 #                                       # project; set empty to disable. Slow ceph-fuse hosts:
 #                                       # set lower in host.conf (e.g. 15000).
 # MUTAGEN_MAX_STAGING_FILE_SIZE="2GB"   # opt-in: cap individual staged file size
+# MUTAGEN_REMOTE_FILE_MODE=0640         # remote files; Mutagen carries executable bits
+# MUTAGEN_REMOTE_DIRECTORY_MODE=0750    # remote directories
+# The permission settings apply when the session is created.
 
 # Optional — Slurm output dir override (host.conf typically sets SLURM_ENABLED)
 # SLURM_LOG_DIR="$REMOTE_DIR"            # where slurm-<jobid>.out lands

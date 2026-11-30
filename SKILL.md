@@ -144,9 +144,10 @@ This is not academic. A patched launcher was staged, waited on with a fixed `sle
 ```bash
 rt -p fact-cluster/train verify train.py configs/run.yaml     # waits (default 60s) until they match
 rt -p fact-cluster/train verify --timeout 5 --interval 1 launch.sh
+rt -p fact-cluster/train flush --timeout 60 train.py configs/run.yaml
 ```
 
-It hashes each path locally, has the remote hash the same paths, and compares — including recomputing the local side afterwards, so a file edited mid-check is not certified. Exit codes mirror the flush codes:
+Both commands hash each path on both sides and recheck the local hashes to catch edits during the check. `flush` with paths requests a sync cycle before verifying. The path checks use these exit codes:
 
 | rc | meaning |
 |---|---|
@@ -181,6 +182,11 @@ created from the string form by an older `rt` can still carry it as one pattern 
 nothing: the tell is such a "pattern" in `rt sync status`, or `mutagen sync list` counting the files you meant to
 exclude. Recreate that session (`rt disconnect && rt connect`).
 
+If another user on the remote needs access, set profile options such as
+`MUTAGEN_REMOTE_FILE_MODE=0640` and `MUTAGEN_REMOTE_DIRECTORY_MODE=0750`.
+These octal defaults apply on the remote when the sync session is created.
+Mutagen carries executable permissions from the source file.
+
 Three consequences that have each cost time:
 
 1. **A training run writing to `outputs/` or `checkpoints/` produces nothing locally.** That is by design — those are large — but it means the local replica is *not* a copy of the remote, and "it did not sync" is usually "it was never in scope". Write results you want back to a path outside the ignore set, or fetch them explicitly with `rt exec 'cat …'`.
@@ -195,6 +201,19 @@ rt -p fact-cluster/scratch exec "pwd"
 rt -p fact-cluster/scratch exec "nvidia-smi"
 rt -p fact-cluster/scratch exec --no-flush "ls"          # skip flush for fast iteration
 rt -p fact-cluster/scratch exec --timeout 30 "cat big.log"   # bound the wait
+rt -p fact-cluster/scratch exec --argv bash -c 'printf "%s\n" "$1"' bash 'two words'
+```
+
+Use `--argv` for exact program arguments, including empty ones or strings containing spaces.
+The wrapper keeps the argument text out of its process command line. Use this form for a
+literal `pgrep -f` search. The remote needs `base64` to decode the arguments.
+
+For a local script that can run from stdin, stream it to the remote interpreter. This works
+with session-less profiles and read-only project directories.
+
+```bash
+rt -p host/work exec --no-flush --argv python3 - --input 'runs/trial A' < ./analyze.py
+rt -p host/work exec --no-flush --argv sh -s -- 'runs/trial A' < ./analyze.sh
 ```
 
 **To bound a read, use `--timeout`, never `timeout(1)`.** macOS has no `timeout` — it is `gtimeout`, from coreutils, and usually not installed — so `timeout 30 rt … exec …` dies with `command not found: timeout` **without running the command at all**. Written as `timeout 30 rt … exec … | head -3` it is worse: the pipeline still exits 0 because `head` succeeded, so a read that never happened is indistinguishable from a successful read that returned nothing. `rt exec --timeout SECS` implements the bound inside `rt` in pure Bash, needs no GNU binary, and exits **124** (timeout(1)'s conventional code) when it elapses.
@@ -330,7 +349,7 @@ Measured 2026-11-23/24 (google-colab-cli 0.8.0):
 
 All run Ubuntu 24.04 and Python 3.13 with gcc, git, tmux, rsync and curl. Over rt's ssh, CUDA works on T4 and L4 (PyTorch 2.14, CUDA 13.0), and JAX on the TPU: rt hands every command the TPU settings Colab gives its notebook kernel. The TPU serves one process at a time, so while a notebook kernel (or `colab exec`) holds it, an rt job gets "The TPU is already in use", and the other way round. A100, G4, H100 and v6e1 were refused through the CLI on 2026-11-24 (HTTP 503; v6e1 timed out), as others had reported the day before (google-colab-cli#273). Accelerators cost many times a CPU runtime, so never start one without the user's go-ahead.
 
-**A request the CLI gives up on is not left billing.** When `colab new` times out, Colab may still make the runtime a few minutes later (google-colab-cli#263), with no record and no watchdog. So `up` then asks Colab, by that request's own id, for up to 10 minutes whether it was allocated, and takes such a runtime over (ssh, watchdog) as if `colab new` had returned it: `up` for a scarce GPU can take about 20 minutes. A refusal (503, no entitlement) is settled with one look. An allocation later than that still bills unrecorded; `rt colab ls` shows it as not ours.
+**Late allocations.** After a timeout, `up` queries the same request for up to 10 minutes and installs the normal watchdog if it finds the runtime (google-colab-cli#263). A refusal gets one check. If a timed-out request is still unconfirmed, rt keeps its request id locally. For 48 hours, `rt colab ls` uses recent requests to identify an otherwise unknown runtime as a `late allocation`. Release that runtime in Colab's Manage sessions panel.
 
 **Setup (once per machine).** Install the official CLI pinned — `uv tool install --python 3.12 'google-colab-cli==0.8.0'` — and have the **user** sign in by running `colab usage` in a terminal (it prints a link; they approve every scope and paste back the code; the token goes to the OS keychain). Then `rt colab setup` creates `~/.ssh/rt_colab_ed25519`, puts `Include ~/.ssh/rt-colab.d/*.conf` at the top of `~/.ssh/config`, and runs the canary below.
 

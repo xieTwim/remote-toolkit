@@ -553,6 +553,8 @@ _sync_create() {
   local max_entries="${MUTAGEN_MAX_ENTRY_COUNT-50000}"
   [[ -n "$max_entries" ]] && args+=(--max-entry-count="$max_entries")
   [[ -n "${MUTAGEN_MAX_STAGING_FILE_SIZE:-}" ]] && args+=(--max-staging-file-size="$MUTAGEN_MAX_STAGING_FILE_SIZE")
+  [[ -n "${MUTAGEN_REMOTE_FILE_MODE:-}" ]] && args+=(--default-file-mode-beta="$MUTAGEN_REMOTE_FILE_MODE")
+  [[ -n "${MUTAGEN_REMOTE_DIRECTORY_MODE:-}" ]] && args+=(--default-directory-mode-beta="$MUTAGEN_REMOTE_DIRECTORY_MODE")
 
   mutagen sync create "${args[@]}" "${LOCAL_DIR}" "${mutagen_url}"
 }
@@ -1044,6 +1046,7 @@ cmd_exec() {
 
   # Parse flags
   local bg=false
+  local argv=false
   local name=""
   local no_flush=false
   local timeout_s=""
@@ -1052,6 +1055,7 @@ cmd_exec() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --bg)        bg=true; shift ;;
+      --argv)      argv=true; shift ;;
       --name)      name="$2"; shift 2 ;;
       --name=*)    name="${1#--name=}"; shift ;;
       --no-flush)  no_flush=true; shift ;;
@@ -1063,7 +1067,7 @@ cmd_exec() {
     esac
   done
 
-  [[ ${#cmd_args[@]} -gt 0 ]] || die "Usage: rt exec [--bg] [--name NAME] [--no-flush] [--timeout SECS] <command>"
+  [[ ${#cmd_args[@]} -gt 0 ]] || die "Usage: rt exec [--bg] [--name NAME] [--no-flush] [--timeout SECS] [--argv] <command>"
 
   if [[ -n "$timeout_s" ]]; then
     [[ "$timeout_s" =~ ^[1-9][0-9]*$ ]] \
@@ -1075,12 +1079,30 @@ cmd_exec() {
 
   _sync_preflight_for_exec "$no_flush"
 
-  local command="${cmd_args[*]}"
+  local command
+  if [[ "$argv" == true ]]; then
+    command="$(_exec_argv_command "${cmd_args[@]}")" || die "Could not encode remote command arguments."
+  else
+    command="${cmd_args[*]}"
+  fi
   if [[ "$bg" == true ]]; then
     _exec_bg "$command" "$name"
   else
     _exec_sync "$command" "$timeout_s"
   fi
+}
+
+_exec_argv_command() {
+  local arg quoted="" encoded
+  for arg in "$@"; do
+    quoted+="$(_shq "$arg") "
+  done
+  # Keep literal arguments out of the wrapper's argv so a process search sees only real matches.
+  encoded="$(printf '%s' "$quoted" | base64 | tr -d '\n')" || return 1
+  cat <<EOF
+__rt_argv=\$(printf '%s' '$encoded' | base64 -d) || exit 126
+eval "\$__rt_argv"
+EOF
 }
 
 # ── What `exec` actually delivered ─────────────────────────────────────────────
@@ -1858,11 +1880,16 @@ _status_all() {
 
 # ── Sync subcommand (Mutagen passthroughs) ────────────────────────
 cmd_sync() {
-  load_config
-  _mutagen_check
-
   local sub="${1:-}"
   shift || true
+
+  if [[ "$sub" == flush && $# -gt 0 ]]; then
+    _verify_paths true "$@"
+    return
+  fi
+
+  load_config
+  _mutagen_check
 
   case "$sub" in
     flush)
@@ -1885,7 +1912,7 @@ cmd_sync() {
       mutagen sync list --label-selector "$(_sync_label_selector)" 2>&1 || true
       ;;
     "")
-      die "Usage: rt sync <flush|status>"
+      die "Usage: rt sync flush [--timeout SECS] [--interval SECS] [<path>...] | rt sync status"
       ;;
     *)
       die "Unknown sync subcommand: $sub"
@@ -2055,15 +2082,20 @@ _escapes_via_symlink() {
 #   3  the deadline elapsed while the two sides still differed. This says non-arrival; it does
 #      NOT claim the daemon is still making progress, because a mismatch is not evidence of that.
 cmd_verify() {
+  _verify_paths false "$@"
+}
+
+_verify_paths() {
+  local request_flush="$1"; shift
   load_config
 
   local timeout_s=60 interval=2
   local paths=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --timeout)   timeout_s="$2"; shift 2 ;;
+      --timeout)   [[ $# -ge 2 ]] || die2 "Missing argument for --timeout."; timeout_s="$2"; shift 2 ;;
       --timeout=*) timeout_s="${1#--timeout=}"; shift ;;
-      --interval)  interval="$2"; shift 2 ;;
+      --interval)  [[ $# -ge 2 ]] || die2 "Missing argument for --interval."; interval="$2"; shift 2 ;;
       --interval=*) interval="${1#--interval=}"; shift ;;
       --)          shift; paths+=("$@"); break ;;
       -*)          die2 "Unknown flag: $1" ;;
@@ -2071,10 +2103,14 @@ cmd_verify() {
     esac
   done
 
-  [[ ${#paths[@]} -gt 0 ]] \
-    || die2 "Usage: rt verify [--timeout SECS] [--interval SECS] <path>... (paths are relative to the profile root)"
+  if [[ ${#paths[@]} -eq 0 ]]; then
+    local verb=verify
+    [[ "$request_flush" == false ]] || verb=flush
+    die2 "Usage: rt $verb [--timeout SECS] [--interval SECS] <path>... (paths are relative to the profile root)"
+  fi
   [[ "$timeout_s" =~ ^[0-9]+$ ]]  || die2 "--timeout takes whole seconds, got '$timeout_s'."
   [[ "$interval" =~ ^[1-9][0-9]*$ ]] || die2 "--interval takes whole seconds greater than zero, got '$interval'."
+  timeout_s=$(( 10#$timeout_s ))
 
   # Every reason a path can never be verified is decided HERE, before any waiting. A caller that
   # waits 60 seconds to be told its path was misspelled has been told the wrong thing slowly.
@@ -2121,6 +2157,12 @@ cmd_verify() {
       die2 "That path is excluded from sync, so it can NEVER arrive by syncing and waiting for it would wait forever. Stage it another way, or remove the rule and recreate the session."
     fi
   done
+
+  if [[ "$request_flush" == true ]]; then
+    _run_bounded "${RT_FLUSH_TIMEOUT:-10}" mutagen sync flush \
+      --label-selector "$(_sync_label_selector)" --skip-wait \
+      || die2 "[$RT_PROFILE] Could not request a sync cycle. Check 'rt -p $RT_PROFILE sync status'."
+  fi
 
   local remote_cmd deadline now
   remote_cmd=$(_remote_digest_cmd "${paths[@]}")
@@ -2269,11 +2311,16 @@ cmd_fetch() {
   local no_flush=false
   local detached=false
   local mkdirp=false
+  local required_files=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --no-flush) no_flush=true; shift ;;
       --detached) detached=true; shift ;;
       --mkdir) mkdirp=true; shift ;;
+      --require-file)
+        [[ $# -ge 2 ]] || die "Missing argument for --require-file."
+        required_files+=("$2"); shift 2 ;;
+      --require-file=*) required_files+=("${1#--require-file=}"); shift ;;
       --timeout) [[ $# -ge 2 ]] || die "Missing argument for --timeout."; limit="$2"; shift 2 ;;
       --timeout=*) limit="${1#--timeout=}"; shift ;;
       --) shift; break ;;
@@ -2281,12 +2328,13 @@ cmd_fetch() {
       *) break ;;
     esac
   done
-  [[ $# -ge 2 ]] || die "Usage: rt fetch [--no-flush] [--detached] [--mkdir] [--timeout N] <local-path> <remote-command>
+  [[ $# -ge 2 ]] || die "Usage: rt fetch [--no-flush] [--detached] [--mkdir] [--timeout N] [--require-file PATH] <local-path> <remote-command>
   Runs <remote-command> on the remote, verifies the payload by sha256, and writes it to
   <local-path> ATOMICALLY — the destination is never a partial file.
   Flushes sync first by default; --no-flush uses the remote files as they stand.
   --detached runs the command as a background job on the remote and copies its output back
   in pieces, so neither a slow command nor a dropped connection loses it.
+  --require-file checks a remote regular file before running the command. Repeat for several files.
     rt fetch runs.tar 'cd /data/runs && tar cf - *.csv'
     rt fetch one.csv  'cat /data/runs/one.csv'
     rt fetch --detached counts.txt 'find /data/runs -name done.json | wc -l'
@@ -2305,9 +2353,19 @@ cmd_fetch() {
       --timeout|--timeout=*)
         [[ "$1" != --timeout* && "$1" != *[[:space:]]* ]] \
           || die "[$RT_PROFILE] fetch: '$arg' after the local path would be sent to the remote as part of the command. Options go first: rt fetch --timeout N <local-path> <remote-command>" ;;
+      --require-file|--require-file=*)
+        [[ "$1" != --require-file* && "$1" != *[[:space:]]* ]] \
+          || die "[$RT_PROFILE] fetch: '$arg' after the local path would be sent to the remote as part of the command. Options go first: rt fetch --require-file PATH <local-path> <remote-command>" ;;
     esac
   done
   local command="$*"
+  local required checks=""
+  for required in ${required_files[@]+"${required_files[@]}"}; do
+    [[ -n "$required" ]] || die "--require-file takes a remote path."
+    checks+="[ -f $(_shq "$required") ] || { printf '%s\\n' $(_shq "rt fetch: required remote file missing: $required") >&2; exit 66; }"
+    checks+=$'\n'
+  done
+  command="${checks}${command}"
 
   [[ -e "$dest" && ! -f "$dest" ]] && die "[$RT_PROFILE] fetch destination exists and is not a regular file: $dest"
   local ddir; ddir="$(dirname "$dest")"
@@ -2899,6 +2957,7 @@ _colab_common_paths() {
   COLAB_SSH_CONFIG="${RT_SSH_CONFIG:-$HOME/.ssh/config}"
   # An empty session record, so `colab sessions` lists every runtime on the account as unknown.
   COLAB_LIST_JSON="${RT_HOME}/.rt/_colab/empty-sessions.json"
+  COLAB_PENDING_DIR="${RT_HOME}/.rt/_colab/pending"
 }
 
 _colab_paths() {   # <name>
@@ -3217,7 +3276,27 @@ _colab_setup() {
 # last try. rt asks the same question, by that hash only, so a runtime someone else made on the
 # account is never taken; when the answer is an assignment it writes the session record `colab new`
 # would have written, and up carries on with its ssh and watchdog.
-_colab_cli_log() { printf '%s' "${RT_COLAB_CLI_LOG:-$HOME/.config/colab-cli/colab.log}"; }
+_colab_valid_request_url() {
+  local assign_url='^https://colab\.(research|sandbox)\.google\.com/tun/m/assign\?nbh=[A-Za-z0-9_%+=&-]+$'
+  [[ "$1" =~ $assign_url ]]
+}
+
+_colab_request_url() {
+  local url
+  url=$(sed -n 's|.* - colab_cli\.client - DEBUG - Request: GET \(https://colab\.[a-z]*\.google\.com/tun/m/assign?nbh=[^[:space:]]*\)$|\1|p' "$1" | sort -u)
+  _colab_valid_request_url "$url" || return 1
+  printf '%s' "$url"
+}
+
+_colab_save_pending() (
+  umask 077
+  local tmp record
+  mkdir -p "$COLAB_PENDING_DIR" || return 1
+  tmp=$(mktemp "$COLAB_PENDING_DIR/.request.XXXXXXXX") || return 1
+  record="$COLAB_PENDING_DIR/$(date +%s).${tmp##*.}"
+  printf '%s\n%s\n' "$1" "$2" > "$tmp" && mv "$tmp" "$record" || { rm -f "$tmp"; return 1; }
+  printf '%s' "$record"
+)
 
 _colab_cli_python() {   # <colab-bin>: the interpreter the CLI runs on, from its script's #! line
   local f="$1" l
@@ -3242,6 +3321,9 @@ res = state.client._issue_request(url, schema=Union[GetAssignmentResponse, Assig
 if not isinstance(res, Assignment):
     print("RT_NO_ASSIGNMENT")
     sys.exit(0)
+if not name:
+    print("RT_ASSIGNED " + res.endpoint)
+    sys.exit(0)
 info = res.runtime_proxy_info
 state.store.add(SessionState(name=name, token=info.token, url=info.url, endpoint=res.endpoint,
                              token_expires_at=info.expires_at(), variant=variant,
@@ -3250,31 +3332,49 @@ print("RT_ADOPTED " + res.endpoint)
 PY
 }
 
-_colab_adopt() {   # <colab-bin> <name> <cli-log-line-before-new>: 0 once this request's runtime is recorded
-  local url py variant accel shape="STANDARD" tries=1 i out wait="${RT_COLAB_ADOPT_WAIT:-600}" poll="${RT_COLAB_ADOPT_POLL:-30}"
-  url=$(tail -n +"$(( $3 + 1 ))" "$(_colab_cli_log)" 2>/dev/null \
-        | sed -n 's|.* - colab_cli\.client - DEBUG - Request: GET \(https://[^ ]*/tun/m/assign?nbh=[^ ]*\)$|\1|p' | head -n 1 || true)
+_colab_adopt() {   # <colab-bin> <name> <request-url> <timed-out: true|false>
+  local url="$3" py variant accel shape="STANDARD" tries=1 i out wait="${RT_COLAB_ADOPT_WAIT:-600}" poll="${RT_COLAB_ADOPT_POLL:-30}"
   (( poll > 0 )) || poll=1
-  [[ -n "$url" ]] || { warn "The colab CLI's log has no request for '$2', so rt cannot ask Colab whether it was allocated."; return 1; }
   py=$(_colab_cli_python "$1") || { warn "The colab CLI's Python was not found, so rt cannot ask Colab whether '$2' was allocated."; return 1; }
   variant=$(sed -n 's/.*[?&]variant=\([A-Z0-9_]*\).*/\1/p' <<<"$url")
   accel=$(sed -n 's/.*[?&]accelerator=\([A-Z0-9_]*\).*/\1/p' <<<"$url")
   [[ "$url" == *'&shape=hm'* ]] && shape=HIGH_RAM
   # A refusal (503, 400, 412) settles it with one look; a timeout leaves the outcome open for minutes.
-  if grep -qiE 'timeout|timed out' "$COLAB_DIR/new.out" 2>/dev/null; then
+  if [[ "$4" == true ]]; then
     tries=$(( wait / poll + 1 ))
     info "The request for '$2' timed out; asking Colab for up to $(( wait / 60 )) min whether it allocated it anyway ..."
   fi
   for ((i = 1; i <= tries; i++)); do
-    out=$("$py" -I -c "$(_colab_adopt_py)" "$url" "$COLAB_JSON" "$2" "${variant:-DEFAULT}" "${accel:-NONE}" "$shape" 2>&1 || true)
-    case "$out" in
-      *RT_ADOPTED*)       return 0 ;;
-      *RT_NO_ASSIGNMENT*) ;;
-      *)                  warn "Asking Colab about '$2' failed: $(tail -n 1 <<<"$out")" ;;
-    esac
+    if out=$("$py" -I -c "$(_colab_adopt_py)" "$url" "$COLAB_JSON" "$2" \
+        "${variant:-DEFAULT}" "${accel:-NONE}" "$shape" </dev/null 2>/dev/null); then
+      [[ "$out" != 'RT_ADOPTED '* ]] || return 0
+    else
+      warn "Could not check the Colab request for '$2'."
+    fi
     (( i == tries )) || sleep "$poll"
   done
   return 1
+}
+
+_colab_late_assignments() {  # <colab-bin>: endpoint and requested name for each observed late allocation
+  local now record timestamp name url py="" out
+  now=$(date +%s)
+  for record in "$COLAB_PENDING_DIR"/*; do
+    [[ -f "$record" ]] || continue
+    timestamp="${record##*/}"; timestamp="${timestamp%%.*}"
+    [[ "$timestamp" =~ ^[1-9][0-9]*$ ]] && (( now - timestamp <= 172800 )) || continue
+    { IFS= read -r name && IFS= read -r url; } < "$record" || continue
+    _colab_valid_request_url "$url" || continue
+    [[ -n "$py" ]] || py=$(_colab_cli_python "$1") || return 0
+    if ! out=$(COLAB_CLI_REQUEST_TIMEOUT=8 "$py" -I -c "$(_colab_adopt_py)" "$url" \
+        "$COLAB_LIST_JSON" "" DEFAULT NONE STANDARD </dev/null 2>/dev/null); then
+      warn "Could not check the earlier Colab request for '$name'."
+      continue
+    fi
+    case "$out" in
+      'RT_ASSIGNED '*) printf '%s %s\n' "${out#RT_ASSIGNED }" "$name" ;;
+    esac
+  done
 }
 
 _colab_up() {
@@ -3337,7 +3437,7 @@ _colab_up() {
 }
 
 _colab_up_one() {   # <name> [<set> <index> <size>]; reads the options _colab_up parsed (hw, hours, idle, new_args)
-  local name="$1" bin before after ep now deadline mark
+  local name="$1" bin before after ep now deadline url pending="" timed_out=false
   _colab_paths "$name"
   [[ ! -e "$COLAB_DIR" ]] || die "Host group $COLAB_GROUP already exists. 'rt colab ls' shows it; 'rt colab down $name' releases it."
   bin=$(_colab_bin)
@@ -3349,13 +3449,24 @@ _colab_up_one() {   # <name> [<set> <index> <size>]; reads the options _colab_up
 
   mkdir -p "$COLAB_DIR"; chmod 700 "$COLAB_DIR"
   info "Creating Colab runtime '$name' ($hw) ..."
-  mark=$(wc -l 2>/dev/null < "$(_colab_cli_log)" | tr -d ' ' || true)
-  if ! "$bin" --config "$COLAB_JSON" new -s "$name" ${new_args[@]+"${new_args[@]}"} </dev/null 2>&1 | tee "$COLAB_DIR/new.out" >&2; then
-    if _colab_adopt "$bin" "$name" "${mark:-0}"; then
+  # Capture this process's debug log privately. The shared log can interleave other requests.
+  if ! "$bin" --config "$COLAB_JSON" --logtostderr new -s "$name" ${new_args[@]+"${new_args[@]}"} \
+      </dev/null 2>"$COLAB_DIR/new.err" | tee "$COLAB_DIR/new.out" >&2; then
+    grep '^\[colab\]' "$COLAB_DIR/new.err" >&2 || true
+    url=$(_colab_request_url "$COLAB_DIR/new.err") || url=""
+    if [[ -n "$url" ]] && grep -qiE 'timeout|timed out' "$COLAB_DIR/new.err" "$COLAB_DIR/new.out"; then
+      timed_out=true
+      pending=$(_colab_save_pending "$name" "$url") || warn "Could not keep the request for another lookup."
+    fi
+    if [[ -n "$url" ]] && _colab_adopt "$bin" "$name" "$url" "$timed_out"; then
+      [[ -z "$pending" ]] || rm -f "$pending" || true
       info "Colab did allocate '$name' after the CLI gave up; rt has taken it over."
     else
       rm -rf "$COLAB_DIR"
-      die "'colab new' failed, and Colab holds no runtime for this request."
+      if [[ -n "$pending" ]]; then
+        die "'colab new' failed and no allocation was observed. 'rt colab ls' checks for a late allocation from this request."
+      fi
+      die "'colab new' failed and no allocation was confirmed. Check 'rt colab ls' for active runtimes."
     fi
   fi
   ep=$(_colab_json_endpoint)
@@ -3368,6 +3479,7 @@ _colab_up_one() {   # <name> [<set> <index> <size>]; reads the options _colab_up
   # without its watchdog. (A global, because the trap may run after this function's locals.)
   COLAB_RELEASE_BIN="$bin"
   trap '_colab_release_and_forget "$COLAB_RELEASE_BIN" || true' EXIT
+  rm -f "$COLAB_DIR/new.err"
   now=$(date +%s); deadline=$(( now + hours * 3600 ))
   {
     printf 'COLAB_ENDPOINT=%q\nCOLAB_HARDWARE=%q\n' "$ep" "$hw"
@@ -3574,6 +3686,7 @@ _colab_down_one() {   # <name>
 
 _colab_ls() {
   local bin list meta g ep hw dl state master keeper ours=" " any=0 rest gone_names="" unkept=""
+  local late="" checked_late=false requested
   _colab_common_paths
   bin=$(_colab_bin)
   list=$(_colab_account_list "$bin") || die "Could not list the account's runtimes: not signed in, or Colab is unreachable."
@@ -3601,7 +3714,16 @@ _colab_ls() {
   [[ -z "$unkept" ]] || printf 'keeper off:%s — nothing on this Mac keeps it connected, and Colab takes back a runtime nothing connects to; rt colab reconnect NAME starts it again\n' "$unkept"
   while read -r ep rest; do
     [[ -n "$ep" && "$ours" != *" $ep "* ]] || continue
-    printf 'not ours: %s (%s) — another machine on this account, the web UI, or a lost record; left alone\n' "$ep" "$rest"
+    if [[ "$checked_late" == false ]]; then
+      late=$(_colab_late_assignments "$bin")
+      checked_late=true
+    fi
+    requested=$(awk -v endpoint="$ep" '$1 == endpoint { print $2; exit }' <<< "$late")
+    if [[ -n "$requested" ]]; then
+      printf 'late allocation: %s (%s) — request %s; use Manage sessions in Colab to release it\n' "$ep" "$rest" "$requested"
+    else
+      printf 'not ours: %s (%s) — another machine on this account, the web UI, or a lost record; left alone\n' "$ep" "$rest"
+    fi
   done <<<"$list"
   info "Account: $(_colab_usage_summary "$bin" || echo unknown)"
 }
@@ -3825,6 +3947,10 @@ COMMANDS:
                        here, so a cut that big happened downstream of rt.
   exec --no-flush <cmd>
                        Skip sync flush (faster for fast iteration)
+  exec --argv <program> [arg...]
+                       Pass exact arguments, including empty ones. Requires
+                       remote base64. The wrapper keeps arguments out of its
+                       own process command line.
   exec --timeout SECS <cmd>
                        Bound the wait on a foreground command; exits 124 if it
                        elapses. Use this instead of wrapping rt in timeout(1) --
@@ -3841,6 +3967,9 @@ COMMANDS:
                        SSH reachability and digest checks. --detached runs the
                        command as a background job and copies its output back in
                        pieces: for a slow command or a connection that drops.
+  fetch --require-file PATH <local-path> <remote-command>
+                       Require a remote regular file before running the command.
+                       Repeat for multiple paths. Returns 66 if a file is missing.
   push [--mkdir] <local-path> <remote-path>
                        Upload ONE file and install it atomically after SHA-256
                        verification. Bypasses Mutagen sync; relative targets use
@@ -3860,7 +3989,11 @@ COMMANDS:
   verify --timeout N --interval N <path>...
                        Bound the wait (default 60s, polling every 2s)
   sync flush           Force sync to reconcile now
+  sync flush [--timeout SECS] [--interval SECS] <path>...
+                       Request a sync cycle and verify that these files arrived.
+                       Uses the same paths and exit codes as verify.
   flush                Same as 'sync flush'
+  flush <path>...      Same as 'sync flush <path>...'
   sync status          Detailed Mutagen sync state for this profile
   slurm submit <script> [-- sbatch_args...]
                        Flush sync, then sbatch (requires SLURM_ENABLED=1)
@@ -3937,8 +4070,6 @@ ENVIRONMENT:
   RT_COLAB_KEY         ssh key for Colab runtimes (default: ~/.ssh/rt_colab_ed25519)
   RT_COLAB_ADOPT_WAIT  seconds rt colab up asks Colab whether a timed-out request was
                        allocated after all (default: 600)
-  RT_COLAB_CLI_LOG     the colab CLI's log, where its requests are found (default:
-                       ~/.config/colab-cli/colab.log)
   RT_COLAB_KEEP        0: no keeper, so nothing keeps a runtime connected (default: 1)
   RT_COLAB_KEEP_EVERY  seconds between the keeper's connections (default: 300)
   RT_COLAB_KEEP_AWAKE  0: the keeper lets this Mac sleep when idle (default: 1)
@@ -3962,6 +4093,9 @@ CONFIG LAYOUT (in \$RT_HOME):
     MUTAGEN_SYNC_MODE    default: two-way-resolved
     MUTAGEN_IGNORE_VCS   1 = pass --ignore-vcs (default), 0 = sync .git
     MUTAGEN_IGNORE       bash array of extra ignore patterns
+    MUTAGEN_REMOTE_FILE_MODE       octal default for remote files, e.g. 0640
+    MUTAGEN_REMOTE_DIRECTORY_MODE  octal default for remote directories, e.g. 0750
+                                   Both apply at session creation.
     SLURM_LOG_DIR        where slurm-<id>.out lands (default: \$REMOTE_DIR)
     (any host-level var here overrides the host.conf value)
 
@@ -4018,7 +4152,7 @@ main() {
         RT_PROFILE="$2"; shift 2; continue ;;
       --profile=*)  RT_PROFILE="${1#--profile=}"; shift; continue ;;
       --)           stop=true ;;
-      --name|--timeout|--interval|--password)
+      --name|--timeout|--interval|--password|--require-file)
         rest+=("$1"); shift
         [[ $# -gt 0 ]] && { rest+=("$1"); shift; }
         continue ;;

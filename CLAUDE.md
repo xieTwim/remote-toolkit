@@ -126,13 +126,15 @@ existing verb works on it through an ssh alias; `rt colab` only adds the lifecyc
   first in root's .bashrc, above its interactive-only guard: sshd's bash reads .bashrc for a remote
   command, so every rt command and tmux job has them. Without them libtpu asks a metadata server
   that does not answer and JAX fails.
-- Late allocations: `_colab_up_one` notes the CLI log's length before `colab new` and tees its
-  output. On failure `_colab_adopt` takes the first `GET .../tun/m/assign?nbh=` URL logged after
-  that mark (the request's notebook hash; the CLI's own retries reuse it), and runs `_colab_adopt_py`
-  on the CLI's interpreter (`_colab_cli_python`, from the script's #! line): `Client._issue_request`
-  on that URL returns an Assignment if Colab made one, and then the same SessionState `colab new`
-  writes goes into this runtime's record. Asked once after a refusal, every 30 s for 10 min after a
-  timeout (RT_COLAB_ADOPT_WAIT/_POLL). These are CLI internals, so 24q2 checks them on the installed CLI.
+- Late allocations: `_colab_up_one` captures the CLI's stderr privately and extracts a unique
+  `GET .../tun/m/assign?nbh=` URL from that invocation. The request hash stays the same across
+  the CLI's retries. `_colab_adopt_py` uses the CLI's interpreter and `Client._issue_request`
+  to look up that URL. `up` writes the normal session record when it finds an assignment.
+  It checks once after a refusal and for up to 10 minutes after a timeout (RT_COLAB_ADOPT_WAIT/_POLL).
+  Timed-out requests are saved in the private pending directory. `ls` checks requests from the
+  last 48 hours for account runtimes it cannot otherwise identify and reports any match.
+  The `ls` lookup leaves the session record and runtime alone. Canary 24q2 checks the installed
+  CLI interfaces, and 24p5 exercises a lookup after the wait window.
 - Tests: canary block 24 (stub CLI in `$CSTUB`, `_colab_ssh` stubbed; real CLI only in 24q and 24q2;
   the keeper is 24K1-24K9, its loop bounded by `_run_bounded`; RT_COLAB_KEEP=0 for the rest of the block).
 
