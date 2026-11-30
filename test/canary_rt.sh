@@ -2363,6 +2363,110 @@ chk "24f the watchdog went over, the VM's digest matched it, and it carries the 
 sed -n '/RT_COLAB_WATCHDOG.$/,/^RT_COLAB_WATCHDOG$/p' "$C/boot.sh" | sed '1d;$d' > "$C/wd.sh"
 bash -n "$C/wd.sh" 2>/dev/null && bash -n "$C/boot.sh" 2>/dev/null; rc=$?
 chk "24g the bootstrap and the watchdog it installs are valid shell" "$rc"
+
+# Run the generated transfer commands and watchdog against one scratch VM directory. The clock
+# jumps across the idle limit while an upload is blocked, and curl records release requests.
+(
+  vm="$C/transfer-vm"; mkdir -p "$vm/bin" "$RT_HOME/colab-transfer"; : > "$RT_HOME/colab-transfer/colab.meta"
+  export RT_TEST_VM="$vm"
+  if ! command -v flock >/dev/null 2>&1; then
+    # macOS has the same advisory-lock syscall, without the Linux utility.
+    cat > "$vm/bin/flock" <<'PY'
+#!/usr/bin/env python3
+import fcntl
+import sys
+
+args = sys.argv[1:]
+try:
+    lock = fcntl.LOCK_SH if args[0] == "-s" else fcntl.LOCK_EX | fcntl.LOCK_NB
+    fcntl.flock(int(args[-1]), lock)
+except BlockingIOError:
+    sys.exit(75)
+PY
+    chmod +x "$vm/bin/flock"
+  fi
+  export PATH="$vm/bin:$PATH"
+  cat > "$vm/clock.sh" <<'EOF'
+date() { command cat "$RT_TEST_VM/now"; }
+sleep() {
+  [ "$1" = 60 ] || return 0
+  [ -s "$RT_TEST_VM/ticks" ] || return 1
+  head -n 1 "$RT_TEST_VM/ticks" > "$RT_TEST_VM/now"
+  sed '1d' "$RT_TEST_VM/ticks" > "$RT_TEST_VM/next"
+  mv "$RT_TEST_VM/next" "$RT_TEST_VM/ticks"
+}
+getconf() { echo 100; }
+awk() { echo 0; }
+tmux() { return 1; }
+pgrep() { return 1; }
+mount() { :; }
+curl() { date >> "$RT_TEST_VM/releases"; }
+stat() { command stat "$@" 2>/dev/null || command stat -f %m "$3"; }
+EOF
+  sed "s|/root/.rt_colab|$vm|g; s|\$(tbe_addr)|127.0.0.1|g" "$C/wd.sh" > "$vm/watchdog.sh"
+  watchdog_at() {
+    printf '%s\n' "$base" > "$vm/now"
+    printf '%s\n' "$@" > "$vm/ticks"
+    : > "$vm/releases"
+    BASH_ENV="$vm/clock.sh" bash "$vm/watchdog.sh" > "$vm/watchdog.err" 2>&1
+  }
+  RT_HOST_GROUP=colab-transfer; RT_PROFILE=colab-transfer/work; REMOTE_DIR="$vm"
+  _sync_preflight_for_exec() { :; }
+  _ssh() {
+    local script=${1//\/root\/.rt_colab/$vm}
+    if [[ "$script" == *RT_PUSH_OK* ]]; then
+      script='cat() {
+        if [ "$#" -eq 0 ]; then
+          : > "$RT_TEST_VM/upload-started"
+          for _ in {1..160}; do
+            [ ! -e "$RT_TEST_VM/finish-upload" ] || break
+            sleep 0.05
+          done
+        fi
+        command cat "$@"
+      }
+'"$script"
+    fi
+    bash -c "$script"
+  }
+  base=$(date +%s)
+  printf '10\n' > "$vm/idle_minutes"
+  printf '%s\n' "$((base + 3600))" > "$vm/deadline"
+  printf 'file\0bytes' > "$vm/input"
+  cmd_push "$vm/input" uploaded > "$vm/push.out" 2> "$vm/push.err" & upload=$!
+  for _ in {1..60}; do
+    [ ! -e "$vm/upload-started" ] || break
+    sleep 0.05
+  done
+  touch -t 200001010000 "$vm/transfer_activity" "$vm/stale"
+  watchdog_at "$((base + 600))"
+  [ -e "$vm/upload-started" ] && [ ! -s "$vm/releases" ] && : > "$vm/held"
+
+  # A fetch can run alongside the upload. The upload still holds the lock when it returns.
+  _run_bounded 3 cmd_fetch "$vm/downloaded" 'cat input' > "$vm/fetch.out" 2> "$vm/fetch.err" && \
+    cmp -s "$vm/input" "$vm/downloaded" && [[ "$vm/transfer_activity" -nt "$vm/stale" ]] && : > "$vm/concurrent"
+  printf '%s\n' "$((base + 600))" > "$vm/deadline"
+  watchdog_at "$((base + 600))"
+  grep -qxF "$((base + 600))" "$vm/releases" && grep -qF 'releasing: deadline reached' "$vm/watchdog.log" && : > "$vm/hard-deadline"
+  : > "$vm/finish-upload"
+  wait "$upload" && cmp -s "$vm/input" "$vm/uploaded" && [ -e "$vm/transfer_activity" ] && : > "$vm/delivered"
+
+  # Advance the fake clock from startup across one transfer completed between polls.
+  # Its mtime is the latest activity and release follows exactly one idle window later.
+  python3 -c 'import os, sys; t = int(sys.argv[2]); os.utime(sys.argv[1], (t, t))' "$vm/transfer_activity" "$((base + 590))"
+  printf '%s\n' "$((base + 3600))" > "$vm/deadline"
+  watchdog_at "$((base + 600))" "$((base + 1190))"
+  grep -qxF "$((base + 1190))" "$vm/releases" && [ "$(wc -l < "$vm/releases")" -eq 1 ] && : > "$vm/idle-reset"
+)
+vm="$C/transfer-vm"
+chk "24g1 a slow push protects the runtime past the idle limit and other transfers can proceed" \
+    "$([ -e "$vm/held" ] && [ -e "$vm/concurrent" ] && [ -e "$vm/delivered" ] && echo 0 || echo 1)" \
+    "$(cat "$vm/push.err" "$vm/fetch.err" 2>/dev/null)"
+chk "24g2 an active transfer cannot extend the runtime deadline" \
+    "$([ -e "$vm/hard-deadline" ] && echo 0 || echo 1)"
+chk "24g3 a transfer completed between watchdog checks restarts the idle timer" \
+    "$([ -e "$vm/idle-reset" ] && echo 0 || echo 1)" "$(cat "$vm/watchdog.log" "$vm/watchdog.err" 2>/dev/null)"
+
 ( _colab_extend t1 --hours 3 ) >/dev/null 2>&1; rc=$?
 dl2=$(sed -n 's/^COLAB_DEADLINE=//p' "$M")
 chk "24h extend moves the deadline on the VM and in the record" \

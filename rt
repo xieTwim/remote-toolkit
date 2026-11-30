@@ -2396,7 +2396,7 @@ cmd_fetch() {
 
   local token remote tmp acct
   token="__rt_fetch_end_${$}_${RANDOM}__"
-  remote="$(_fetch_remote_cmd "$token" "$command")"
+  remote="$(_colab_transfer_cmd "$(_fetch_remote_cmd "$token" "$command")")"
   # The incoming file is a SIBLING of the destination, never in TMPDIR: the final step must be a
   # rename within one filesystem, because a cross-device `mv` copies, and a copy interrupted
   # halfway is exactly the partial destination this verb exists to make impossible.
@@ -2466,7 +2466,7 @@ _fetch_detached() {  # <dest> <command> <limit-seconds or EMPTY>
   [[ -z "$limit" ]] || deadline=$(( $(date +%s) + limit ))
   local tmp="${dest}.rt-incoming.$$"
 
-  _exec_bg "$(_fetch_detached_job "$stage" "$command")" "$name"
+  _exec_bg "$(_colab_transfer_cmd "$(_fetch_detached_job "$stage" "$command")")" "$name"
 
   # A stop from this side is acted on between calls. Unlike a foreground fetch there IS something
   # to stop it with: the job is a tmux session.
@@ -2539,7 +2539,7 @@ _fetch_detached_wait() {  # <dest> <tmp> <session> <stage> <deadline or EMPTY>
     _fd_interrupted || return $?
     want=$(( t_len - off )); (( want <= chunk )) || want=$chunk
     got=0
-    if _ssh "tail -c +$((off + 1)) ${stage}.out | head -c ${want}" </dev/null > "${tmp}.part" 2>/dev/null; then
+    if _ssh "$(_colab_transfer_cmd "tail -c +$((off + 1)) ${stage}.out | head -c ${want}")" </dev/null > "${tmp}.part" 2>/dev/null; then
       got="$(wc -c < "${tmp}.part" | tr -d ' ')"
     fi
     if [[ "$got" -eq "$want" ]]; then
@@ -2719,7 +2719,7 @@ cmd_push() {
   # the digest instead of installing a plausible file. The bytes are on disk before anything
   # claims anything about them.
   local remote rc=0
-  remote="$(_push_remote_cmd "$dst" "$want" "$mode" "$mkdir")"
+  remote="$(_colab_transfer_cmd "$(_push_remote_cmd "$dst" "$want" "$mode" "$mkdir")")"
   _ssh "$remote" < "$src" || rc=$?
   case "$rc" in
     0) info "[$RT_PROFILE] push verified $n bytes -> $dst (sha256 $want)"; return 0 ;;
@@ -3095,10 +3095,29 @@ EOF
   chmod 600 "$COLAB_ALIAS"
 }
 
-# Runs on the VM, from its own file. Releases the runtime when the deadline passes, or after
-# idle_minutes in which nothing was busy: no rt background job (a tmux session rt_*), no command
-# running over ssh, and less than half a core of CPU (an idle runtime spends about 0.16 of a core
-# on Colab's own processes).
+# Each transfer holds a shared lock so concurrent transfers can proceed and the watchdog sees
+# even a slow one with no measurable CPU use. The mtime also records transfers between polls.
+_colab_transfer_cmd() {
+  if [[ "$RT_HOST_GROUP" != colab-* || ! -f "$RT_HOME/$RT_HOST_GROUP/colab.meta" ]]; then
+    printf '%s\n' "$1"
+    return
+  fi
+  cat <<'TRANSFER'
+__rt_activity=/root/.rt_colab/transfer_activity
+if [ -d /root/.rt_colab ] && { exec 9>>"$__rt_activity"; } 2>/dev/null; then
+  flock -s 9 2>/dev/null || true
+  touch "$__rt_activity" 2>/dev/null || true
+  trap 'touch "$__rt_activity" 2>/dev/null || true' EXIT
+fi
+(
+TRANSFER
+  printf '%s\n' "$1"
+  # The parent holds the lock. A process launched by fetch must not inherit it.
+  printf '%s\n' ') 9>&-'
+}
+
+# Runs on the VM, from its own file. Releases the runtime at its deadline or after idle_minutes
+# without a transfer, an rt tmux job, a command running over ssh, or half a core of CPU.
 _colab_watchdog_script() {
   cat <<'WATCHDOG'
 #!/bin/bash
@@ -3136,15 +3155,30 @@ release() {
 }
 # A watchdog that could not release would only look like a safeguard: stop, so `up` sees it gone.
 a=$(tbe_addr) || { log "TBE_RUNTIME_ADDR not found, so this runtime cannot be released from here: exiting"; rm -f "$d/watchdog.pid"; exit 3; }
+( : >> "$d/transfer_activity" ) 2>/dev/null || true
 hz=$(getconf CLK_TCK); last=$(date +%s); prev=$(cpu_jiffies)
 log "started: deadline $(cat "$d/deadline"), idle limit $(cat "$d/idle_minutes") min, release endpoint $a"
 while sleep 60; do
   now=$(date +%s); cur=$(cpu_jiffies); used=$((cur - prev)); prev=$cur
-  busy "$used" $((30 * hz)) && last=$now
   deadline=$(cat "$d/deadline" 2>/dev/null || echo 0)
-  idle=$(cat "$d/idle_minutes" 2>/dev/null || echo 20)
   if [ "$deadline" -gt 0 ] && [ "$now" -ge "$deadline" ]; then release "deadline reached"; sleep 120; continue; fi
-  if [ $((now - last)) -ge $((idle * 60)) ]; then release "idle for $idle min"; sleep 120; fi
+  busy "$used" $((30 * hz)) && last=$now
+  idle=$(cat "$d/idle_minutes" 2>/dev/null || echo 20)
+
+  # Hold the exclusive lock through the idle release request so a new transfer cannot start
+  # after the idle check. If there is already a transfer, only contention counts as busy.
+  lock_rc=0
+  { exec 9>>"$d/transfer_activity"; } 2>/dev/null && flock -n -E 75 9 2>/dev/null || lock_rc=$?
+  [ "$lock_rc" -ne 75 ] || last=$now
+  transfer=$(stat -c %Y "$d/transfer_activity" 2>/dev/null || echo 0)
+  [ "$transfer" -le "$last" ] || last=$transfer
+  if [ $((now - last)) -ge $((idle * 60)) ]; then
+    release "idle for $idle min" 9>&-
+    exec 9>&-
+    sleep 120
+  else
+    exec 9>&-
+  fi
 done
 WATCHDOG
 }
@@ -4015,6 +4049,7 @@ COMMANDS:
                        Mac's idle sleep until it goes; a closed lid still ends it.
                        A watchdog on the VM releases it after H hours (default 4)
                        or M idle minutes (default 20; 10 with an accelerator).
+                       Push and fetch count as activity and reset the idle timer.
                        --count N (1-10) makes a set: runtimes NAME-1 ... NAME-N,
                        each as above, created one after another. All or nothing:
                        if one cannot be created, those already up are released.

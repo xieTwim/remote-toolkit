@@ -91,6 +91,15 @@ existing verb works on it through an ssh alias; `rt colab` only adds the lifecyc
   watchdog does not count an open idle connection as busy, so idle release is unchanged. Real runs
   (2026-11-24/25): a CPU runtime with a job ran 3 h 50 min on the connection opened at creation,
   never reopened; with a 5-minute idle limit and no job, one was still released at 5 min.
+  A T4 released itself during an upload (2026-11-30), so `push` and `fetch` now share a lock
+  while moving bytes or producing a payload. The watchdog uses the lock and the file's mtime
+  to track active and recently completed transfers independently of the release deadline.
+- What the account answers for an accelerator is per accelerator, not per account. On 2026-11-30,
+  with two L4s held by other sessions of ours, `assign` for an L4 returned 412 with Google's bare
+  error page (no reason, nothing in the body), three times over three hours and once more for a
+  single runtime asked for by name; a T4 was granted at once as the account's third GPU runtime, and
+  A100, H100 and G4 all returned 503 as on 11-24. So a refusal says nothing about the other cards,
+  and `up`'s message points at the next thing to try.
 - `colab sessions` exits 1 when it fails (no network, a sign-in that needs a person), and its
   traceback quotes the source line that prints "No active sessions found on server." So
   `_colab_account_list` reads the exit status before the text (24n3), and accepts an empty answer

@@ -181,9 +181,11 @@ What `rt colab` adds over writing the ssh alias by hand:
   and holds off the Mac's idle sleep until the runtime goes: a CPU runtime kept this way was still
   up at 3 h 50 min. A closed lid or a network outage of that length still ends it.
 - **The runtime releases itself.** A watchdog on the VM calls Colab's release endpoint at the
-  deadline (`--hours`, default 4) or after `--idle-minutes` (default 20) with no rt job, no ssh
-  command and under half a core of CPU; an open connection alone does not count. `rt colab down
-  NAME` releases it at once and confirms it has left the account.
+  deadline (`--hours`, default 4) or after `--idle-minutes` (default 20, and 10 with an
+  accelerator) with no rt job, SSH command, or transfer and under half a core of CPU. For newly
+  created runtimes, `rt push` and `rt fetch` count as activity during the transfer and restart
+  the idle timer when they finish. `rt colab down NAME` releases the runtime at once and confirms
+  it has left the account.
 - **Other runtimes on the account are left alone.** `rt colab ls` lists them as `not ours`.
 - **Late allocations.** When `colab new` times out, rt checks that request for up to 10 minutes
   and installs a watchdog if it finds the runtime. For the following 48 hours,
@@ -199,7 +201,10 @@ What `rt colab` adds over writing the ssh alias by hand:
 
 Measured with 0.8.0 (CU per hour): standard 2 vCPU, 12 GB, 0.08; `--high-mem` 8 vCPU, 50 GB, 0.26;
 `--gpu T4` 1.15; `--gpu L4` (12 vCPU, 52 GB) 1.94; `--tpu v5e1` (24 vCPU, 47 GB; JAX works through rt) 3.09. A100, G4,
-H100 and v6e1 were refused through the CLI when tried (2026-11-24). Each runtime's disk (226-236 GB)
+H100 and v6e1 were refused through the CLI when tried (2026-11-24, and the three GPUs again on 11-30).
+A refusal is per accelerator: on 11-30, with two L4s held by other sessions, an L4 came back 412 (Google
+gives no reason) while a T4 came up at once as the account's third GPU runtime — so ask for another card
+before concluding the account has no GPU. Each runtime's disk (226-236 GB)
 is gone on release, so move results out with `rt fetch` first.
 
 ## Things You May Need to Do Manually
