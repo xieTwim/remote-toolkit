@@ -1701,8 +1701,8 @@ for push_shell in sh bash zsh; do
     printf '  SKIP 18z4 push modes under %s (not installed)\n' "$push_shell"
     continue
   fi
-  _ssh() { "$push_shell" -f -c "umask $push_mask; $1"; }
-  for push_case in 644:022:644 755:027:750 600:000:600 644:222:444 644:077:600; do
+  _ssh() { "$push_shell" -f -c "set -C; umask $push_mask; $1"; }
+  for push_case in 644:022:644 755:027:750 600:000:600 644:222:444 644:077:600 644:777:0; do
     IFS=: read -r push_mode push_mask push_expected <<< "$push_case"
     chmod "$push_mode" "$SCRATCH/plain.txt"
     push_dest="mode-$push_shell-$push_mode-$push_mask"
@@ -1711,11 +1711,11 @@ for push_shell in sh bash zsh; do
         "$([ "$rc" = 0 ] && [ "$(modeof "$P/$push_dest")" = "$push_expected" ] && echo 0 || echo 1)" \
         "rc=$rc mode=$(modeof "$P/$push_dest")"
   done
-  push_mask=077
+  push_mask=777
   push_dest="replace-$push_shell"
   printf 'old\n' > "$P/$push_dest"; chmod 750 "$P/$push_dest"
   cmd_push "$SCRATCH/plain.txt" "$push_dest" 2>"$E18"; rc=$?
-  chk "18z5 $push_shell replacement preserves destination mode despite umask" \
+  chk "18z5 $push_shell replacement preserves destination mode under umask 0777" \
       "$([ "$rc" = 0 ] && [ "$(modeof "$P/$push_dest")" = 750 ] && cmp -s "$SCRATCH/plain.txt" "$P/$push_dest" && echo 0 || echo 1)" \
       "rc=$rc mode=$(modeof "$P/$push_dest")"
 done

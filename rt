@@ -2590,8 +2590,9 @@ esac
 __rt_dir=\$(dirname "\$__rt_d")
 if [ ! -d "\$__rt_dir" ] && [ "${4:-0}" = 1 ]; then mkdir -p "\$__rt_dir" || { echo "RT_MKDIR_FAILED \$__rt_dir" >&2; exit 99; }; fi
 [ -d "\$__rt_dir" ] || { echo "RT_NO_DEST_DIR \$__rt_dir" >&2; exit 98; }
-__rt_t="\$__rt_d.rt-incoming.\$\$"
-cat > "\$__rt_t" || { rm -f "\$__rt_t"; echo RT_WRITE_FAILED >&2; exit 99; }
+# Keep staging readable for verification, then apply the destination mode before the rename.
+__rt_t=\$(umask 077; mktemp "\$__rt_d.rt-incoming.XXXXXX") || { echo RT_STAGE_FAILED >&2; exit 99; }
+cat >| "\$__rt_t" || { rm -f "\$__rt_t"; echo RT_WRITE_FAILED >&2; exit 99; }
 __rt_got=\$(\$RTH < "\$__rt_t" | awk '{print \$1}')
 __rt_n=\$(wc -c < "\$__rt_t" | tr -d ' ')
 if [ "\$__rt_got" != $(_shq "$2") ]; then
