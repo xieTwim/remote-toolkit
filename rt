@@ -2190,6 +2190,27 @@ cmd_verify() {
   _verify_paths false "$@"
 }
 
+# Mutagen reports individual application failures separately from the session's LastError.
+_verify_report_transition_problems() {
+  local p error limit requested bytes
+  while IFS= read -r -d '' p && IFS= read -r -d '' error && IFS= read -r -d '' limit; do
+    for requested in "$@"; do
+      [[ "$p" == "$requested" ]] || continue
+      warn "[$RT_PROFILE] Mutagen remote transition problem for '$p': $error"
+      case "$error" in
+        *'unable to set staged file permissions'*'no such file or directory'*)
+          if [[ "$limit" =~ ^[1-9][0-9]{0,17}$ ]] && bytes=$(wc -c < "$LOCAL_DIR/$p" | tr -d '[:space:]') \
+             && [[ "$bytes" =~ ^[0-9]{1,18}$ ]] && (( bytes > limit )); then
+            warn "[$RT_PROFILE] '$p' is $bytes bytes, above the live staging limit of $limit bytes."
+          fi
+          warn "[$RT_PROFILE] The staged file was missing during apply. For a launch, stage an independent verified copy with 'rt push' or 'rt exec --script'." ;;
+      esac
+    done
+  done < <(mutagen sync list --label-selector "$(_sync_label_selector)" \
+    --template '{{range .}}{{$limit := .Configuration.MaximumStagingFileSize}}{{with .Beta.EndpointState}}{{range .TransitionProblems}}{{.Path}}{{"\x00"}}{{.Error}}{{"\x00"}}{{$limit}}{{"\x00"}}{{end}}{{end}}{{end}}' \
+    2>/dev/null)
+}
+
 _verify_paths() {
   local request_flush="$1"; shift
   load_config
@@ -2313,21 +2334,23 @@ _verify_paths() {
       fi
       warn "[$RT_PROFILE] NOT ARRIVED after ${timeout_s}s. These differ:"
       # Report per path, so the caller learns WHICH file and whether it is absent or different.
-      local line want got
+      local line want got record
+      local mismatched=()
       while IFS= read -r line; do
         want="${line%%  *}"; p="${line#*  }"
-        # `|| true`: grep exits 1 when the remote said nothing about this path, and under
-        # `set -euo pipefail` that would abort here and exit 1 — leaking a status outside the
-        # 0/2/3 contract this command promises, in the middle of reporting a mismatch.
-        got=$(grep -F "  $p" <<< "$remote" | head -1) || true
-        got="${got%%  *}"
+        got=""
+        while IFS= read -r record; do
+          if [[ "${record#*  }" == "$p" ]]; then got="${record%%  *}"; break; fi
+        done <<< "$remote"
         [[ "$want" == "$got" ]] && continue
+        mismatched+=("$p")
         if [[ "$got" == "MISSING" ]]; then
           printf '    %-40s absent on the remote\n' "$p" >&2
         else
           printf '    %-40s differs (local %s… remote %s…)\n' "$p" "${want:0:8}" "${got:0:8}" >&2
         fi
       done <<< "$local1"
+      if [[ "${mismatched[0]:-}" ]]; then _verify_report_transition_problems "${mismatched[@]}"; fi
       warn "[$RT_PROFILE] A mismatch is NOT evidence that sync is still working on it — check 'rt -p $RT_PROFILE sync status'."
       return 3
     fi
@@ -3130,6 +3153,13 @@ _colab_ssh() { ssh -o BatchMode=yes "$@"; }   # one seam, so the tests can stand
 
 _colab_fmt_time() { date -r "$1" '+%F %H:%M' 2>/dev/null || date -d "@$1" '+%F %H:%M'; }
 
+_colab_proxy_command() {   # <colab-bin> <session config> <session name>
+  # In 0.8.0, the bare proxy resolves the sole session by printing to stdout. The cmd
+  # route resolves only the named session and keeps diagnostics off the SSH byte stream.
+  printf '%s --config %s ssh --proxy-mode --colab-internal-mode cmd -s %s -i %s' \
+    "$(_shq "$1")" "$(_shq "$2")" "$(_shq "$3")" "$(_shq "${COLAB_KEY}.pub")"
+}
+
 # The bridge must never create a runtime. With every proxy variable pointed at a dead port, so no
 # request can leave this machine, the exact ProxyCommand form must exit 2 with "not found" and
 # write nothing to stdout (stdout is the ssh byte stream).
@@ -3139,8 +3169,7 @@ _colab_canary() {   # <colab-bin>
   : > "$tmp/s.json"
   out=$(env -u NO_PROXY -u no_proxy HTTPS_PROXY="$dead" HTTP_PROXY="$dead" ALL_PROXY="$dead" \
           https_proxy="$dead" http_proxy="$dead" all_proxy="$dead" \
-          "$bin" --config "$tmp/s.json" ssh --proxy-mode --colab-internal-mode cmd \
-          -s rt-canary -i "${COLAB_KEY}.pub" </dev/null 2>"$tmp/err") || rc=$?
+          bash -c "$(_colab_proxy_command "$bin" "$tmp/s.json" rt-canary)" </dev/null 2>"$tmp/err") || rc=$?
   err=$(cat "$tmp/err" 2>/dev/null || true)
   rm -rf "$tmp"
   [[ $rc -eq 2 && -z "$out" && "$err" == *"not found"* ]] && return 0
@@ -3218,7 +3247,7 @@ _colab_write_alias() {   # <colab-bin>
 Host ${COLAB_GROUP}
   HostName ${COLAB_GROUP}
   User root
-  ProxyCommand $1 --config ${COLAB_JSON} ssh --proxy-mode --colab-internal-mode cmd -s ${COLAB_NAME} -i ${COLAB_KEY}.pub 2>>${COLAB_PROXY_LOG}
+  ProxyCommand $(_colab_proxy_command "$1" "$COLAB_JSON" "$COLAB_NAME") 2>>${COLAB_PROXY_LOG}
   IdentityFile ${COLAB_KEY}
   IdentitiesOnly yes
   ForwardAgent no

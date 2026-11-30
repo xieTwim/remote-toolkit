@@ -111,6 +111,10 @@ stable, `2` = blocked or unverifiable (bad/ignored path, sync not propagating, n
 `3` = still different at the deadline. A `3` means non-arrival; it is **not** a promise that sync
 is still working on it.
 
+On non-arrival, `verify` also reports any live Mutagen apply error for the requested file. If
+a staging error shows the file exceeds the session's configured cap, `verify` prints both sizes.
+For a launch that needs an independent copy, use `rt exec --script` or a digest-verified `rt push`.
+
 ### Transfer a file directly
 
 `rt push` uploads a local file; `rt fetch` saves a remote command's output. Both verify SHA-256
@@ -201,6 +205,10 @@ What `rt colab` adds over writing the ssh alias by hand:
   the idle timer when they finish. `rt colab down NAME` releases the runtime at once and confirms
   it has left the account.
 - **Other runtimes on the account are left alone.** `rt colab ls` lists them as `not ours`.
+- **Always-on host.** Install `rt` and the pinned `colab` CLI on that host under a dedicated
+  system account. Sign in to Colab there, run `rt colab setup`, and create and manage new runtimes
+  from that account. The keeper runs on the host that created the runtime and survives logout
+  from an SSH terminal. Use the host's own credential store and SSH key.
 - **Late allocations.** When `colab new` times out, rt checks that request for up to 10 minutes
   and installs a watchdog if it finds the runtime. For the following 48 hours,
   `rt colab ls` can match an otherwise unknown runtime to the earlier request and show it as

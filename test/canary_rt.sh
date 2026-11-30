@@ -1186,6 +1186,23 @@ out=$( cmd_verify --timeout 0 launch.sh sub/cfg.yaml 2>&1 ); rc=$?
 chk "15d a path absent on the remote is reported as absent, not as a mismatch" \
     "$([ "$rc" = 3 ] && grep -q 'launch.sh.*absent' <<< "$out" && echo 0 || echo 1)" "rc=$rc"
 
+out=$(
+  warn() { printf '%s\n' "$*" >&2; }
+  mutagen() {
+    case "$*" in *'.TransitionProblems'*)
+      printf '%s\0%s\0%s\0' launch.sh 'unable to set staged file permissions: no such file or directory' 1 \
+        launch.sh.backup 'unrelated transition problem' 1
+      ;;
+    esac
+  }
+  cmd_verify --timeout 0 launch.sh sub/cfg.yaml 2>&1
+); rc=$?
+chk "15d0 verify identifies a failed apply for the mismatching file, without reporting other paths" \
+    "$([ "$rc" = 3 ] && grep -q "transition problem for 'launch.sh'" <<< "$out" \
+       && grep -q 'above the live staging limit' <<< "$out" && grep -q 'staged file was missing during apply' <<< "$out" \
+       && ! grep -q 'unrelated transition problem' <<< "$out" \
+       && echo 0 || echo 1)" "$out"
+
 (
   _run_bounded() { printf '%s\n' "$*" > "$SCRATCH/flush15"; }
   cmd_sync flush --timeout 0 launch.sh
@@ -2513,7 +2530,7 @@ chk "24d up creates the runtime with the flags given and records it as profile c
     "$([ $rc = 0 ] && grep -qx 'new -s t1 --high-mem' "$C/calls" && grep -qx 'REMOTE_HOST="colab-t1"' "$RT_HOME/colab-t1/host.conf" && grep -qx 'REMOTE_DIR="/content/work"' "$RT_HOME/colab-t1/work.conf" && grep -qx 'COLAB_ENDPOINT=m-s-test-t1' "$M" && echo 0 || echo 1)" \
     "rc=$rc $(cat "$C/err")"
 chk "24e the alias bridges without the creating form, multiplexes one connection, forwards nothing" \
-    "$(grep -qF -- 'ssh --proxy-mode --colab-internal-mode cmd -s t1 ' "$A" && grep -qx '  ControlMaster auto' "$A" && grep -qx '  ControlPersist 15m' "$A" && grep -qx '  ForwardAgent no' "$A" && grep -qx '  IdentitiesOnly yes' "$A" && ! grep -qF -- '--rm' "$A" && echo 0 || echo 1)" \
+    "$(grep -qF -- "ssh --proxy-mode --colab-internal-mode cmd -s 't1' " "$A" && grep -qx '  ControlMaster auto' "$A" && grep -qx '  ControlPersist 15m' "$A" && grep -qx '  ForwardAgent no' "$A" && grep -qx '  IdentitiesOnly yes' "$A" && ! grep -qF -- '--rm' "$A" && echo 0 || echo 1)" \
     "$(cat "$A" 2>/dev/null)"
 dl=$(sed -n 's/^COLAB_DEADLINE=//p' "$M"); cr=$(sed -n 's/^COLAB_CREATED=//p' "$M")
 chk "24f the watchdog went over, the VM's digest matched it, and it carries the deadline and idle limit" \
@@ -2938,6 +2955,41 @@ if real=$(command -v colab 2>/dev/null) && [ -n "$real" ]; then
     "$py" -I -c 'from colab_cli.common import state; from colab_cli.client import Client, Assignment, GetAssignmentResponse; from colab_cli.state import SessionState; assert hasattr(Client, "_issue_request") and hasattr(state, "config_path"); assert {"name", "token", "url", "endpoint", "token_expires_at", "variant", "accelerator", "machine_shape"} <= set(SessionState.model_fields)' >/dev/null 2>&1; rc=$?
   else rc=1; fi
   chk "24q2 the installed colab CLI still has what taking over a late allocation uses (its Python, Client._issue_request, SessionState)" "$rc"
+  if [ -n "$py" ]; then
+    "$py" -I - <<'PY'
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from unittest.mock import patch
+
+import typer
+from colab_cli.commands import ssh
+from colab_cli.common import state
+
+fixture = object()
+banner = "SSH-2.0-fixture\r\n"
+
+def bridge(session, identity, remove, mode):
+    assert session is fixture and mode == "cmd" and not remove
+    print(banner, end="")
+    return 0
+
+output, diagnostics = StringIO(), StringIO()
+with patch.object(state, "get_session", return_value=fixture), \
+     patch.object(state, "sync_sessions", side_effect=AssertionError("account queried")), \
+     patch.object(ssh, "_auto_create_session", side_effect=AssertionError("runtime allocated")), \
+     patch.object(ssh, "_run_proxy_bridge", side_effect=bridge), \
+     redirect_stdout(output), redirect_stderr(diagnostics):
+    try:
+        ssh.ssh(session="fixture", proxy_mode=True, identity="fixture.pub", ssh_mode="cmd")
+    except typer.Exit as error:
+        assert error.exit_code == 0
+    else:
+        raise AssertionError("no bridge exit status")
+assert output.getvalue() == banner
+PY
+    rc=$?
+  else rc=1; fi
+  chk "24q3 the installed named proxy sends only the SSH stream without listing or assigning runtimes" "$rc"
 else
   echo "  skip 24q (no colab CLI installed)"
 fi
